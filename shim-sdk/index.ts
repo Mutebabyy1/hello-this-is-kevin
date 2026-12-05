@@ -56,6 +56,10 @@ export function definePrivilegedHandlers(contracts: any, handlers: Record<string
       contract: contracts[name],
       handler,
     })),
+    // Name-keyed view of the same handlers. lib/ctx.ts dispatches by
+    // contract NAME and accepts either shape, so the two files can never
+    // silently disagree about the registry's layout.
+    byName: { ...handlers },
   };
 }
 
