@@ -19,6 +19,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import * as schema from "../game/schema";
+import { privilegedHandlers } from "../game/privileged";
 
 const DATA_DIR = process.env.DATA_DIR || "./data";
 mkdirSync(DATA_DIR, { recursive: true });
@@ -65,6 +66,42 @@ export function makeCtx() {
     // In Muse this busts the client's query cache. Standalone clients
     // refetch on their own after each action, so this is a no-op.
     invalidateQueries: () => {},
+    // In Muse the privileged handlers in game/privileged.ts run
+    // out-of-process on the host. Standalone there is no separate host,
+    // so dispatch straight to them in-process: same handlers, same
+    // environment, same answers (this is where STATS_PASSWORD is read).
+    //
+    // The dispatch is deliberately shape-tolerant. The handler registry
+    // has existed in more than one shape across package versions
+    // (an `entries` list of {contract, handler}, a `byName` record, a
+    // plain name->handler record), and the contract descriptor has been
+    // both an object carrying `name` and a bare name string. Matching by
+    // NAME across all of those shapes means one stale support file in a
+    // partial re-upload degrades to a clear boot-log diagnosis (see the
+    // startup self-check in server.ts) instead of a request-time 500.
+    executePrivileged: async (contract: { name: string } | string, args: unknown) => {
+      const wanted = typeof contract === "string" ? contract : contract?.name;
+      const reg = privilegedHandlers as unknown as {
+        entries?: { contract?: { name?: string } | string; handler?: unknown }[];
+        byName?: Record<string, unknown>;
+      } & Record<string, unknown>;
+      let handler: unknown;
+      if (Array.isArray(reg.entries)) {
+        const entry = reg.entries.find((e) => {
+          const n = typeof e.contract === "string" ? e.contract : e.contract?.name;
+          return n === wanted;
+        });
+        handler = entry?.handler;
+      }
+      if (typeof handler !== "function" && reg.byName) handler = reg.byName[wanted ?? ""];
+      if (typeof handler !== "function" && wanted && typeof reg[wanted] === "function") {
+        handler = reg[wanted];
+      }
+      if (typeof handler !== "function") {
+        throw new Error(`privileged implementation not found: ${wanted ?? "(unnamed contract)"}`);
+      }
+      return (handler as (a: never) => unknown)(args as never);
+    },
   };
 }
 
