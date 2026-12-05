@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Lobby, loadRooms, saveRooms, type Session } from "./Lobby";
 import { Phone } from "./Phone";
+import { StatsPage } from "./Stats";
 
 const KEY = "kevin-mp-session";
 
@@ -15,6 +16,17 @@ function loadSession(): Session | null {
 
 export function App() {
   const [session, setSession] = useState<Session | null>(loadSession);
+  // Owner-only stats page: reached only by typing the /stats address. It is
+  // linked from nowhere in the game UI on purpose.
+  const isStats = typeof window !== "undefined"
+    && window.location.pathname.replace(/\/+$/, "").endsWith("/stats");
+  if (isStats) {
+    return (
+      <div className="min-h-dvh" style={{ background: "var(--bg)", color: "var(--text)" }}>
+        <StatsPage />
+      </div>
+    );
+  }
   return (
     <div className="min-h-dvh" style={{ background: "var(--bg)", color: "var(--text)" }}>
       {session ? (
