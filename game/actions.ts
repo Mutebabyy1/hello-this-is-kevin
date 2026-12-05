@@ -4,6 +4,7 @@
 // act.ts behind one discriminated `act` action.
 
 import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
+import { privileged } from "@space/privileged";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import * as schema from "./schema";
 import { BANKS, BLOCS, CORPS, COWORKERS, DIALOGUE_LINES, HOMETOWNS, JURISDICTIONS, LIFESTYLE, PERSONA_COUNT, PERSONA_MAP, SCRIPTS_OF_DAY, STICKY_NOTES } from "./content";
@@ -23,6 +24,48 @@ function roomCode(): string {
 function newToken(): string {
   return Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
+
+// --- Owner stats (private player counter) ---------------------------------
+// The password lives ONLY in the STATS_PASSWORD environment variable: it is
+// never stored in code, the database, or the client bundle, and the value
+// itself never enters action code — the host-side privileged functions in
+// privileged.ts answer "is one configured?" and "does this attempt match?"
+// When the variable is unset the feature is disabled entirely and callers
+// see the same "disabled" result the standalone host turns into a 404.
+
+// Epoch ms of the most recent local midnight in America/New_York.
+function nyMidnightMs(nowMs: number): number {
+  const dateParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date(nowMs));
+  const dp = Object.fromEntries(dateParts.map((p) => [p.type, p.value]));
+  const y = Number(dp.year), m = Number(dp.month), d = Number(dp.day);
+  // Probe the zone offset at UTC midnight of that local date, then step to
+  // the UTC instant that is local midnight; iterate so DST edges settle.
+  let guess = Date.UTC(y, m - 1, d);
+  for (let i = 0; i < 3; i++) {
+    const localParts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }).formatToParts(new Date(guess));
+    const lp = Object.fromEntries(localParts.map((p) => [p.type, p.value]));
+    const asUTC = Date.UTC(Number(lp.year), Number(lp.month) - 1, Number(lp.day),
+      Number(lp.hour) % 24, Number(lp.minute), Number(lp.second));
+    guess += Date.UTC(y, m - 1, d) - asUTC;
+  }
+  return guess;
+}
+
+const statsResponse = z.object({
+  status: z.enum(["ok", "disabled", "wrong"]),
+  totalOperators: z.number().optional(),
+  totalRooms: z.number().optional(),
+  newToday: z.number().optional(),
+  newLast7Days: z.number().optional(),
+  activeLast24h: z.number().optional(),
+  pulledAt: z.string().optional(),
+});
 
 // SP lineage registry, adapted: SP keyed one-redemption per device; the
 // server has no device identity, so an import keys on the code's hash and
@@ -280,6 +323,48 @@ export const Actions = {
       const raw = JSON.stringify(payload);
       const code = "KEVIN1." + btoa(unescape(encodeURIComponent(raw)));
       return { code };
+    },
+  }),
+
+  getStats: defineAction({
+    description: "Owner-only player counter: checks a password against the STATS_PASSWORD environment variable and returns aggregate operator/room counts only (no names, codes, or personal data). Disabled when the variable is unset.",
+    request: z.object({ password: z.string().max(200) }),
+    response: statsResponse,
+    privileged: [privileged.statsPasswordStatus, privileged.checkStatsPassword],
+    async handler(ctx, args): Promise<z.infer<typeof statsResponse>> {
+      const { configured } = await ctx.executePrivileged(privileged.statsPasswordStatus, {});
+      if (!configured) return { status: "disabled" };
+      const { ok } = await ctx.executePrivileged(privileged.checkStatsPassword, { password: args.password });
+      if (!ok) return { status: "wrong" };
+      const db = ctx.db<typeof schema>();
+      const now = Date.now();
+      const todayStart = nyMidnightMs(now);
+      const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+      const dayAgo = now - 24 * 60 * 60 * 1000;
+      // Counts come from the game's own saved rows: players.joinedAt is the
+      // operator's creation instant (stamped on every create/join since the
+      // first schema), players.lastSeenAt is refreshed on every state poll,
+      // rooms.createdAt is the room's creation instant. Removed (kicked)
+      // operators still count toward "ever created" — they were created.
+      const playerRows = await db.select({ joinedAt: schema.players.joinedAt, lastSeenAt: schema.players.lastSeenAt }).from(schema.players);
+      const roomRows = await db.select({ id: schema.rooms.id }).from(schema.rooms);
+      let newToday = 0, newLast7Days = 0, activeLast24h = 0;
+      for (const p of playerRows) {
+        const joined = p.joinedAt.getTime();
+        if (joined >= todayStart) newToday++;
+        if (joined >= weekAgo) newLast7Days++;
+        if (p.lastSeenAt.getTime() >= dayAgo) activeLast24h++;
+      }
+      const pulledAt = new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/New_York", dateStyle: "full", timeStyle: "medium",
+      }).format(new Date(now));
+      return {
+        status: "ok",
+        totalOperators: playerRows.length,
+        totalRooms: roomRows.length,
+        newToday, newLast7Days, activeLast24h,
+        pulledAt,
+      };
     },
   }),
 
