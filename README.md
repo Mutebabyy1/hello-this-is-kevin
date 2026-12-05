@@ -8,7 +8,10 @@ host: built client, the game's own unmodified server code, and a small
 standalone host (SQLite persistence, `PORT`/`0.0.0.0`, environment-only
 config). **No API keys, no accounts system, no external services** — the
 game's free-text judging is a deterministic rules engine, so the full
-game runs with zero credentials.
+game runs with zero credentials. One optional owner feature: set
+`STATS_PASSWORD` (a password you pick) and a private player counter
+appears at `/stats` — counts only, linked from nowhere in the game;
+leave it unset and the page does not exist.
 
 **To deploy, follow [DEPLOY.md](./DEPLOY.md)** — the exact sequence:
 GitHub repo → push → Railway → env vars → public domain → smoke test.

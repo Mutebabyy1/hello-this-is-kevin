@@ -17,10 +17,12 @@ straight from this folder (`Dockerfile`, `railway.json`, `package.json`).
    volume in the steps below. Do that step — it's the one people skip
    and regret. (What survives a restart is stated plainly at the
    bottom of this file.)
-2. **No keys, no secrets.** Unlike most games there is nothing to
-   configure beyond the storage path: the game's free-text judging is
-   a built-in rules engine, not an AI service. If a step below ever
-   asks you for an API key, you're on the wrong screen.
+2. **No API keys.** Unlike most games there is nothing to configure
+   beyond the storage path: the game's free-text judging is a built-in
+   rules engine, not an AI service. If a step below ever asks you for
+   an API key, you're on the wrong screen. (One *optional* password of
+   your own choosing — `STATS_PASSWORD`, for your private player
+   counter — is covered in Step 2 and at the bottom of this file.)
 3. **Two games, one account — yes.** A GitHub account holds as many
    repos as you like, and a Railway account holds as many services as
    you like. Consequences and Kevin deploy as two repos → two Railway
@@ -40,7 +42,8 @@ straight from this folder (`Dockerfile`, `railway.json`, `package.json`).
    in **the contents of this folder** — everything: `server.ts`,
    `package.json`, `bun.lock`, `Dockerfile`, `railway.json`,
    `render.yaml`, `.env.example`, and the folders `game/`, `lib/`,
-   `shim-sdk/`, `public/`, `drizzle/`, `client-src/`.
+   `shim-sdk/`, `shim-privileged/`, `public/`, `drizzle/`,
+   `client-src/`.
    - Skip `node_modules/` if it's present — the host installs its own.
    - GitHub's web uploader refuses more than 100 files at once in some
      browsers; if it complains, upload in two or three batches (folders
@@ -57,8 +60,12 @@ straight from this folder (`Dockerfile`, `railway.json`, `package.json`).
    build and start commands come from it — you don't type either.
 4. **Attach storage (don't skip):** open the service → **Settings →
    Volumes → New Volume**, mount path: `/data`.
-5. **Set variables:** service → **Variables** tab → add exactly one:
-   - `DATA_DIR` = `/data`
+5. **Set variables:** service → **Variables** tab → add:
+   - `DATA_DIR` = `/data` (required)
+   - `STATS_PASSWORD` = a password **you pick** (optional — this turns
+     on your private player counter at `https://<your-domain>/stats`;
+     see "Owner stats page" at the bottom of this file. Leave it out
+     entirely if you don't want the page — it won't exist.)
    - Do **not** set `PORT` — Railway provides it, and the server reads it.
 6. Wait for the deploy to go green.
 
@@ -99,7 +106,7 @@ the room code; they make their own operators.
 | Build step | `bun install --production`, then the Dockerfile copies the folder as-is. The client in `public/` is already built — hosts never rebuild it |
 | Port | Binds `0.0.0.0:$PORT` (host-provided; 3000 locally) |
 | Health check | `GET /healthz` → `{"ok":true}` (already wired in `railway.json`) |
-| Env vars | `DATA_DIR` only (plus host-set `PORT`). Full list in `.env.example` |
+| Env vars | `DATA_DIR` (plus host-set `PORT`, and optional `STATS_PASSWORD`). Full list in `.env.example` |
 | Storage | One SQLite file, `kevin.db`, in `DATA_DIR`. 1 GB volume is generous |
 
 ## Storage model — what survives a host restart
@@ -126,9 +133,33 @@ the room code; they make their own operators.
 |---|---|---|
 | `PORT` | set by host | The port the server listens on. Never set it yourself on Railway/Render. |
 | `DATA_DIR` | yes, on a volume | Folder holding `kevin.db` — every room and save. Must match the attached volume's mount path. Default `./data`. |
+| `STATS_PASSWORD` | no | A password **you** pick. Set it and the owner-only player counter exists at `/stats`; leave it unset and that page does not exist at all. |
 
 No other configuration exists. There are no secrets baked into this
-package.
+package — the stats password lives only in the host's variables, never
+in any file here.
+
+## Owner stats page (the player counter)
+
+Only you, the owner, can see this. It is **not linked anywhere in the
+game** — players will never find it; you reach it by typing the address
+yourself: `https://<your-domain>/stats`.
+
+- **Off by default.** If `STATS_PASSWORD` is not set, `/stats` returns
+  404 — the page simply does not exist.
+- **To turn it on:** set `STATS_PASSWORD` in the service's Variables
+  tab to a password you pick, then redeploy/restart. Open `/stats`,
+  enter the password, and you'll see plain counts pulled from the
+  game's own saved data: operators ever created, rooms ever created,
+  new operators today (Eastern), new operators in the last 7 days, and
+  operators active in the last 24 hours — plus the date/time the
+  numbers were pulled. Counts only: no operator names, no room codes,
+  nothing personal.
+- **A wrong password shows "Wrong password." and nothing else** — no
+  counts, no hints.
+- The totals reach back to the first room ever created on that server:
+  they are counted from the saved operators and rooms themselves, so
+  players who joined before this feature existed are included.
 
 ## Running it on your own machine first (optional)
 
@@ -149,13 +180,17 @@ creates `./data/kevin.db` on first boot.
   version runs (`actions.ts`, `act.ts`, `engine.ts`, `tick.ts`,
   `content.ts`, `personas_sp.ts`, `schema.ts`, …).
 - `server.ts` — the standalone host: serves `public/`, answers the
-  game's action calls at `POST /actions`, binds `0.0.0.0:$PORT`, and
-  serializes action calls so two operators in one room can never
+  game's action calls at `POST /actions`, serves the owner-only
+  `/stats` page when `STATS_PASSWORD` is set, binds `0.0.0.0:$PORT`,
+  and serializes action calls so two operators in one room can never
   interleave a read-modify-write of the shared world.
 - `lib/ctx.ts` — the standalone database (SQLite via the game's own
   migrations in `drizzle/`).
 - `shim-sdk/` — a tiny stand-in for the Muse platform package the game
   imports, so the unmodified game code runs anywhere.
+- `shim-privileged/` — the stand-in for the generated `@space/privileged`
+  descriptors (the STATS_PASSWORD check), wired to the same handlers in
+  `game/privileged.ts`.
 - `client-src/` — the game's full client source, kept for reference.
   To change how the game *plays or looks*, edit it in Muse and
   re-export; this package deploys the build, it doesn't rebuild it.
@@ -176,7 +211,8 @@ for real testers.
   `DATA_DIR` isn't on the attached volume, or the volume's mount path
   doesn't match the variable. Fix those two to match exactly.
 - **Host says the build failed:** make sure the *whole folder* was
-  uploaded, including `shim-sdk/`, `drizzle/`, and `bun.lock`.
+  uploaded, including `shim-sdk/`, `shim-privileged/`, `drizzle/`, and
+  `bun.lock`.
 - **A tester "lost" their operator:** their session lives in their
   browser — a cleared cache or a different browser means rejoining the
   room as a new operator. The room itself is still on the server.
