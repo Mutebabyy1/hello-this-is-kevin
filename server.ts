@@ -104,7 +104,17 @@ async function handleStats(req: Request): Promise<Response> {
   const def = Actions.getStats;
   const parsed = def.request.safeParse({ password });
   if (!parsed.success) return statsHtml(statsForm("Wrong password."), 401);
-  const data = await serialized(async () => def.response.parse(await def.handler(ctx, parsed.data)));
+  // Never let an unexpected failure escape as the host's bare 500 page:
+  // log the real error (host logs are the diagnosis) and re-render the
+  // form with a plain retry message. Expected outcomes are unaffected —
+  // a wrong password is the action's own "wrong" result, handled below.
+  let data: Awaited<ReturnType<typeof def.handler>>;
+  try {
+    data = await serialized(async () => def.response.parse(await def.handler(ctx, parsed.data)));
+  } catch (e) {
+    console.error("[stats] getStats failed:", e);
+    return statsHtml(statsForm("Something went wrong — try again."), 500);
+  }
   if (data.status === "disabled") return new Response("Not found", { status: 404 });
   if (data.status !== "ok") return statsHtml(statsForm("Wrong password."), 401);
   const row = (label: string, value: number) =>
@@ -201,3 +211,24 @@ const server = Bun.serve({
 });
 
 console.log(`Hello, This Is Kevin is live on http://0.0.0.0:${server.port}`);
+
+// Owner-stats startup self-check. When STATS_PASSWORD is set, exercise
+// the exact privileged dispatch the /stats POST depends on — once, at
+// boot, where the host logs can see the result. A broken dispatch (the
+// failure mode behind a 500 on every /stats submit) announces itself
+// here with the real error instead of hiding until the owner submits
+// the form. This never blocks serving and never prints the password.
+if (process.env.STATS_PASSWORD) {
+  try {
+    const probe = await serialized(async () =>
+      Actions.getStats.response.parse(await Actions.getStats.handler(ctx, { password: "" })),
+    );
+    if (probe.status === "wrong") {
+      console.log("[stats] owner stats enabled — privileged dispatch verified at boot.");
+    } else {
+      console.warn(`[stats] owner stats self-check got an unexpected status: ${probe.status}`);
+    }
+  } catch (e) {
+    console.error("[stats] owner stats self-check FAILED — /stats submits will fail until this is fixed:", e);
+  }
+}
