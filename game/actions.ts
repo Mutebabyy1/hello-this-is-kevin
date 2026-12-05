@@ -1,0 +1,287 @@
+// Server actions for Hello, This Is Kevin — Multiplayer.
+// One shared world per room (max 4 players), lazily ticked from real time.
+// Room lifecycle + state snapshot live here; every gameplay verb lives in
+// act.ts behind one discriminated `act` action.
+
+import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
+import { and, asc, desc, eq, gt } from "drizzle-orm";
+import * as schema from "./schema";
+import { BANKS, BLOCS, CORPS, COWORKERS, DIALOGUE_LINES, HOMETOWNS, JURISDICTIONS, LIFESTYLE, PERSONA_COUNT, PERSONA_MAP, SCRIPTS_OF_DAY, STICKY_NOTES } from "./content";
+import {
+clamp, dateLabel, dayIndexOf, emoRead, floorClimate, genQueue, isWeekend, netWorth, newPlayer, newWorld,
+payoutMult, quotaFor, quotaToday, seasonDayOf, seasonOf, timeLabel,
+} from "./engine";
+import { loadAuthed, loadRoom, parseWorld, postEvent, postMessage, runTick, saveAll, type DB } from "./roomio";
+import { gameActions, personaFor } from "./act";
+import type { Profile } from "./types";
+
+function roomCode(): string {
+  const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let s = ""; for (let i = 0; i < 5; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  return s;
+}
+function newToken(): string {
+  return Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+// SP lineage registry, adapted: SP keyed one-redemption per device; the
+// server has no device identity, so an import keys on the code's hash and
+// the first-timer bonus keys on the operator identity (name+hometown+bank).
+async function hashKey(prefix: string, material: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(material));
+  const hex = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${prefix}:${hex}`;
+}
+async function claimLineage(db: DB, key: string): Promise<boolean> {
+  const found = await db.select().from(schema.lineage).where(eq(schema.lineage.key, key)).limit(1);
+  if (found[0]) return false;
+  await db.insert(schema.lineage).values({ key, claimedAt: Date.now() });
+  return true;
+}
+
+export function decodeSpSave(code: string): Record<string, unknown> | null {
+  try {
+    if (!code.startsWith("KEVIN1.")) return null;
+    const raw = decodeURIComponent(escape(atob(code.slice(7))));
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed.day !== "number") return null;
+    return parsed;
+  } catch { return null; }
+}
+
+function seedFromSp(p: ReturnType<typeof newPlayer>, sp: Record<string, unknown>) {
+  const num = (v: unknown, d: number) => (typeof v === "number" && isFinite(v) ? v : d);
+  p.balance = Math.max(50, Math.round(num(sp.balance, p.balance)));
+  p.stats.earned = Math.round(num(sp.totalEarned, 0));
+  p.heat = clamp(num(sp.heat, p.heat), 0, 100);
+  const day = num(sp.day, 1);
+  p.tier = clamp(1 + Math.floor((day - 1) / 3), 1, 8);
+  const prof = (sp.profile ?? sp.settings ?? sp) as Record<string, unknown>;
+  const name = prof.name ?? prof.opName ?? sp.name;
+  if (typeof name === "string" && name.trim()) p.profile.name = name.slice(0, 40);
+  const bankId = prof.bankId ?? sp.bankId;
+  if (typeof bankId === "string" && BANKS.some((b) => b.id === bankId)) p.profile.bankId = bankId;
+  const town = prof.hometown ?? sp.hometown;
+  if (typeof town === "string" && town.trim()) p.profile.hometown = town.slice(0, 60);
+}
+
+const profileSchema = z.object({
+  name: z.string().trim().min(1).max(40),
+  gender: z.string().max(20).default("Male"),
+  skin: z.string().max(12).default("#d69a63"),
+  bankId: z.string().max(24).default("chime"),
+  hometown: z.string().trim().min(1).max(60).default("Connellsville, PA"),
+});
+
+export const Actions = {
+  createRoom: defineAction({
+    description: "Creates a new multiplayer room and returns its join code and the host's player token.",
+    request: z.object({
+      profile: profileSchema,
+      pace: z.number().min(0.25).max(4).default(1),
+      // SEASON LENGTH LAW: minimum 14 days, maximum 30 — never the old 7.
+      seasonLength: z.number().int().min(14).max(30).default(14),
+      importCode: z.string().max(200000).optional(),
+    }),
+    response: z.object({ code: z.string(), playerId: z.number(), token: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let code = roomCode();
+      for (let i = 0; i < 8; i++) {
+        const exists = await db.select().from(schema.rooms).where(eq(schema.rooms.code, code)).limit(1);
+        if (!exists[0]) break; code = roomCode();
+      }
+      const world = newWorld(args.seasonLength);
+      const inserted = await db.insert(schema.rooms).values({
+        code, phase: "lobby", pace: args.pace, seasonLength: args.seasonLength, world: JSON.stringify(world), eventSeq: 0,
+      }).returning({ id: schema.rooms.id });
+      const roomId = inserted[0]!.id;
+      const st = newPlayer(args.profile as Profile);
+      if (args.importCode?.trim()) {
+        const sp = decodeSpSave(args.importCode.trim());
+        if (!sp) throw new Error("That KEVIN1 code couldn't be read — make sure the whole code was pasted, or clear the field to start fresh.");
+        const key = await hashKey("imp", args.importCode.trim());
+        if (!(await claimLineage(db, key))) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+        seedFromSp(st, sp);
+      } else {
+        const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());
+        if (await claimLineage(db, key)) st.balance += 1000; // SP first-timer bonus, once per operator identity
+      }
+      const tk = newToken();
+      const prow = await db.insert(schema.players).values({
+        roomId, token: tk, isHost: 1, state: JSON.stringify(st),
+      }).returning({ id: schema.players.id });
+      const pid = prow[0]!.id;
+      await db.update(schema.rooms).set({ hostPlayerId: pid }).where(eq(schema.rooms.id, roomId));
+      world.bailRotation = [pid];
+      await db.update(schema.rooms).set({ world: JSON.stringify(world) }).where(eq(schema.rooms.id, roomId));
+      ctx.invalidateQueries();
+      return { code, playerId: pid, token: tk };
+    },
+  }),
+
+  joinRoom: defineAction({
+    description: "Joins an existing room by code (max 4 players) and returns the new player's token.",
+    request: z.object({
+      code: z.string().trim().min(4).max(8),
+      profile: profileSchema,
+      importCode: z.string().max(200000).optional(),
+    }),
+    response: z.object({ code: z.string(), playerId: z.number(), token: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const found = await loadRoom(db, args.code);
+      if (!found) throw new Error("Room not found — check the code.");
+      const active = found.players.filter((p) => p.removed === 0);
+      if (active.length >= 4) throw new Error("That room is full — 4 operators max per world.");
+      const st = newPlayer(args.profile as Profile);
+      if (args.importCode?.trim()) {
+        const sp = decodeSpSave(args.importCode.trim());
+        if (!sp) throw new Error("That KEVIN1 code couldn't be read — make sure the whole code was pasted, or clear the field to start fresh.");
+        const key = await hashKey("imp", args.importCode.trim());
+        if (!(await claimLineage(db, key))) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+        seedFromSp(st, sp);
+      } else {
+        const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());
+        if (await claimLineage(db, key)) st.balance += 1000; // SP first-timer bonus, once per operator identity
+      }
+      const world = parseWorld(found.room);
+      const day = dayIndexOf(world.clockMin);
+      // A joiner's first judged day is their first FULL day: the partial
+      // join day is never quota-judged (lastDayProcessed starts past it).
+      st.lastDayProcessed = day + 1;
+      const tk = newToken();
+      const prow = await db.insert(schema.players).values({
+        roomId: found.room.id, token: tk, isHost: 0, state: JSON.stringify(st),
+      }).returning({ id: schema.players.id });
+      const pid = prow[0]!.id;
+      genQueue(world, st, pid, day);
+      await db.update(schema.players).set({ state: JSON.stringify(st) }).where(eq(schema.players.id, pid));
+      world.bailRotation = [...new Set([...world.bailRotation, pid])];
+      await db.update(schema.rooms).set({ world: JSON.stringify(world) }).where(eq(schema.rooms.id, found.room.id));
+      const roomRow = { ...found.room, world: JSON.stringify(world) };
+      await postEvent(db, roomRow, world, "system", `📞 ${st.profile.name} just clocked in — a new operator joins the floor.`, {}, pid);
+      await postMessage(db, roomRow, "group", "Salvatore 'Sal' Romano", `Fresh meat: ${st.profile.name}. Show them the ropes or show them the door, I don't care which.`);
+      ctx.invalidateQueries();
+      return { code: found.room.code, playerId: pid, token: tk };
+    },
+  }),
+
+  getState: defineAction({
+    description: "Returns the full room snapshot for one player: shared world, own operator state, the news wire, chat, and a while-you-were-gone catch-up.",
+    request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
+    response: z.object({ snap: z.any() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const L = await loadAuthed(db, args.code, args.token);
+      if (!L) throw new Error("Session not found — rejoin the room.");
+      await runTick(db, L);
+      // Same guard as withRoom: the tick's events/messages are already
+      // posted; persist the world now so a later failure can't re-run it.
+      await saveAll(db, L);
+      const world = L.world; const me = L.myState;
+      const day = dayIndexOf(world.clockMin);
+      const awayMs = Date.now() - L.me.lastSeenAt.getTime();
+      const awayEvents = awayMs > 10 * 60 * 1000
+        ? await db.select().from(schema.events).where(and(eq(schema.events.roomId, L.room.id), gt(schema.events.seq, L.me.lastSeenSeq))).orderBy(asc(schema.events.seq)).limit(40)
+        : [];
+      const news = await db.select().from(schema.events).where(eq(schema.events.roomId, L.room.id)).orderBy(desc(schema.events.seq)).limit(60);
+      const msgs = await db.select().from(schema.messages).where(eq(schema.messages.roomId, L.room.id)).orderBy(desc(schema.messages.seq)).limit(200);
+      await db.update(schema.players).set({ lastSeenSeq: L.room.eventSeq, lastSeenAt: new Date() }).where(eq(schema.players.id, L.me.id));
+      await saveAll(db, L);
+      const playersPub = L.players.filter((p) => p.removed === 0).map((p) => {
+        const s = L.states.get(p.id)!;
+        return {
+          id: p.id, name: s.profile.name, isHost: p.isHost === 1, status: s.status, tier: s.tier,
+          todayEarned: Math.round(s.todayEarned), netWorth: netWorth(world, s), titles: s.titles,
+          blocId: s.blocId, online: Date.now() - p.lastSeenAt.getTime() < 90_000, captures: s.captures,
+          hometown: s.profile.hometown, fedCase: Math.round(s.fedCase), centerStage: s.center.stage,
+          coinSym: s.coinSym, stanceToMe: me.stance[`p:${p.id}`] ?? 0,
+          holdsMyCoin: me.coinSym ? Math.round((s.portfolio[me.coinSym]?.qty ?? 0) * 100) / 100 : 0,
+        };
+      });
+      const myThreads = new Set<string>(["group", `sal:${L.me.id}`, `mom:${L.me.id}`, `sys:${L.me.id}`, `bug:${L.me.id}`]);
+      for (const p of L.players) myThreads.add(`dm:${Math.min(L.me.id, p.id)}:${Math.max(L.me.id, p.id)}`);
+      for (const c of COWORKERS) myThreads.add(`npc:${L.me.id}:${c.id}`);
+      const chat = msgs.filter((m) => myThreads.has(m.thread)).reverse().map((m) => ({
+        id: m.id, seq: m.seq, thread: m.thread, senderId: m.senderId, senderName: m.senderName, body: m.body,
+        reactions: JSON.parse(m.reactions) as Record<string, string[]>,
+      }));
+      const snap = {
+        room: { code: L.room.code, phase: L.room.phase, pace: L.room.pace, seasonLength: L.room.seasonLength, hostId: L.room.hostPlayerId },
+        world: {
+          clockMin: world.clockMin, day, season: seasonOf(world, day), seasonDay: seasonDayOf(world, day), seasonLen: world.seasonLen,
+          dateLabel: dateLabel(day), timeLabel: timeLabel(world.clockMin), weekend: isWeekend(day),
+          fedPressure: Math.round(world.fedPressure), floorRep: Math.round(world.floorRep), journalist: Math.round(world.journalist),
+          market: world.market, corps: world.corps, blacklist: world.blacklist, plans: world.plans,
+          script: { options: world.scriptOptions, winner: world.scriptWinner, votes: world.scriptVotes, live: world.scriptLive ?? -1 },
+          tableGoal: world.tableGoal, insurancePool: world.insurancePool, insuranceMembers: world.insuranceMembers,
+          safehouse: { fund: world.safehouseFund, level: world.safehouseLevel }, bailRotation: world.bailRotation,
+          bets: world.bets, plaques: world.plaques, legacyCards: world.legacyCards, syndicate: world.syndicate,
+          services: world.services, bounties: world.bounties, auction: world.auction, raid: world.raid, huddle: world.huddle,
+          draft: world.draft, pot: world.pot, coworkers: world.coworkers, informantKnown: world.informantKnownBy.includes(L.me.id),
+          informantFed: world.informantFed, seq: L.room.eventSeq,
+          weather: { id: world.weather.id, label: world.weather.label, icon: ({ clear: "☀️", rain: "🌧", storm: "⛈", heat: "🥵", cold: "🥶", snow: "❄️" } as Record<string, string>)[world.weather.id] ?? "🌤" }, salMood: world.salMood, stickyNote: STICKY_NOTES[world.stickyIdx % STICKY_NOTES.length] ?? "",
+          challenge: world.challenge, contracts: world.contracts, favors: world.favors,
+          rival: { name: world.rivalName, netWorth: Math.round(world.rivalNetWorth), sal: world.rivalSal },
+          agentName: world.agentName, startedAtMs: world.startedAtMs, leadVote: world.leadVote,
+          moods: {
+            coworkers: Object.fromEntries(COWORKERS.map((c) => [c.id, emoRead(world, c.id)])),
+            sal: emoRead(world, "sal"),
+            climate: floorClimate(world, COWORKERS.map((c) => c.id)),
+            personas: Object.fromEntries(Object.keys(me.regulars).map((k) => [k, emoRead(world, k)])),
+          },
+        },
+        me: {
+          id: L.me.id, isHost: L.me.isHost === 1, state: me, netWorth: netWorth(world, me), quota: quotaToday(world, me.tier), quotaBase: quotaFor(me.tier), payoutMult: payoutMult(me.tier),
+          callView: (() => {
+            const call = me.activeCall; if (!call) return null;
+            const persona = personaFor(call.personaKey);
+            const beat = persona?.beats[call.beat];
+            return {
+              name: call.name, kind: call.kind, trust: Math.round(call.trust), susp: Math.round(call.susp),
+              winTrust: persona?.winTrust ?? 70, log: call.log,
+              beatText: beat?.v ?? null, choices: beat?.choices.map((c) => c.t) ?? [],
+              sting: call.sting, duoWith: call.duoWith ?? null,
+              recoverAvailable: call.susp >= 75 && !call.recoverUsed,
+              bestChoice: me.utils.includes("leadscan") && beat ? beat.choices.reduce((bi, c, i) => ((c.tr - c.su) > (beat.choices[bi]!.tr - beat.choices[bi]!.su) ? i : bi), 0) : -1,
+            };
+          })(),
+        },
+        players: playersPub,
+        news: news.reverse().map((e) => ({ id: e.id, seq: e.seq, kind: e.kind, actorId: e.actorId, text: e.text, label: e.gameLabel, data: JSON.parse(e.data) as Record<string, unknown> })),
+        catchup: awayEvents.map((e) => ({ seq: e.seq, text: e.text, label: e.gameLabel })),
+        chat,
+        meta: {
+          banks: BANKS, hometowns: HOMETOWNS, blocs: BLOCS, coworkers: COWORKERS, jurisdictions: JURISDICTIONS, lifestyle: LIFESTYLE,
+          corps: CORPS.map((c) => ({ id: c.id, name: c.name, stockSym: c.stockSym, stages: c.stages, basePay: c.basePay })),
+          personas: Object.values(PERSONA_MAP).map((p) => ({ key: p.key, label: p.label, name: p.name, vertical: p.vertical, hint: p.hint, payout: p.payout, sting: !!p.sting, rare: !!p.rare })),
+          scripts: SCRIPTS_OF_DAY, counts: { personas: PERSONA_COUNT, lines: DIALOGUE_LINES },
+        },
+      };
+      return { snap };
+    },
+  }),
+
+  exportSave: defineAction({
+    description: "Exports the player's operator as a KEVIN1 code, readable by the SP edition and by this edition's import (one redemption per code).",
+    request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
+    response: z.object({ code: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const L = await loadAuthed(db, args.code, args.token);
+      if (!L) throw new Error("Session not found — rejoin the room.");
+      const me = L.myState;
+      const day = dayIndexOf(L.world.clockMin);
+      const payload = {
+        day, balance: Math.round(me.balance), totalEarned: Math.round(me.stats.earned), heat: Math.round(me.heat),
+        profile: { name: me.profile.name, bankId: me.profile.bankId, hometown: me.profile.hometown },
+      };
+      const raw = JSON.stringify(payload);
+      const code = "KEVIN1." + btoa(unescape(encodeURIComponent(raw)));
+      return { code };
+    },
+  }),
+
+  ...gameActions,
+} satisfies ActionsModule;
