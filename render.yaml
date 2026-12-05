@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: hello-this-is-kevin
+    runtime: docker
+    plan: starter
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: kevin-data
+      mountPath: /var/data
+      sizeGB: 1
