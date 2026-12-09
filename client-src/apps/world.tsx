@@ -711,9 +711,10 @@ export function BasementApp() {
       </Card>
       <SectionTitle>Burners & premium leads</SectionTitle>
       <Card>
-        <p className="text-xs" style={{ color: "var(--dim)" }}>Burner numbers shed heat — less each time, pricier each time, hard cap of 3 per season. The loop is closed by arithmetic, not by trust.</p>
+        <p className="text-xs" style={{ color: "var(--dim)" }}>Burner numbers shed heat — less each time, pricier each time, hard cap of 3 per season. The loop is closed by arithmetic, not by trust. A stocked burner (the tutorial's starter bundle) spends free on the same ladder.</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <ActBtn kind="burnerBuy" color="var(--surface2)">Buy a burner (#{me.burnersSeason + 1} this season)</ActBtn>
+          {(me.burnerStock ?? 0) > 0 && <ActBtn kind="burnerUse" color="var(--accent-dim)">Use stocked burner (free) — {me.burnerStock} in hand</ActBtn>}
           <ActBtn kind="premiumLead" color="var(--surface2)">Premium lead ($150)</ActBtn>
           <ActBtn kind="lifeline" args={{ kind: "gordy" }} color="var(--surface2)">Ask Gordy for a tip</ActBtn>
         </div>
@@ -1107,7 +1108,7 @@ function ExportSave() {
 }
 
 export function SettingsApp() {
-  const { snap, currentApp, reportBug, host, leaveRoom, toast } = useGame();
+  const { snap, currentApp, reportBug, host, leaveRoom, toast, openTutorial } = useGame();
   const me = snap.me.state;
   const [bug, setBug] = useState("");
   const [copied, setCopied] = useState(false);
@@ -1154,6 +1155,13 @@ export function SettingsApp() {
           </div>
         )}
         <button type="button" className="mt-3 text-sm" style={{ color: "var(--red)" }} onClick={leaveRoom}>Leave this room (this device)</button>
+      </Card>
+
+      <SectionTitle>Help</SectionTitle>
+      <Card>
+        <p className="text-sm">New here, or rusty? The tutorial walks the phone, the calls, the money, the heat and the seasons in 7 short steps — skip any time, replay any time.</p>
+        <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>{me.tutorialDone ? "You already collected the starter bundle — replays pay in knowledge only." : "Finish it once and the starter bundle lands: $250 + a stocked burner."}</p>
+        <div className="mt-2"><button type="button" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }} onClick={openTutorial}>🎓 Open the tutorial</button></div>
       </Card>
 
       <SectionTitle>Sound & voices</SectionTitle>
