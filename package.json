@@ -1,1 +1,15 @@
-{"dependencies":{"@hatch/space-sdk":"file:./shim-sdk","@space/privileged":"file:./shim-privileged","drizzle-orm":"0.45.2","zod":"4.4.3"},"name":"hello-this-is-kevin","private":true,"scripts":{"start":"bun run server.ts"},"type":"module","version":"1.1.0"}
+{
+  "dependencies": {
+    "@hatch/space-sdk": "file:./shim-sdk",
+    "@space/privileged": "file:./shim-privileged",
+    "drizzle-orm": "0.45.2",
+    "zod": "4.4.3"
+  },
+  "name": "hello-this-is-kevin",
+  "private": true,
+  "scripts": {
+    "start": "bun run server.ts"
+  },
+  "type": "module",
+  "version": "1.2.0"
+}
