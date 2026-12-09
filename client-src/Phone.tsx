@@ -36,7 +36,7 @@ const APPS: AppDef[] = [
 const CORE = APPS.slice(0, 8);
 const EXTRA = APPS.slice(8);
 
-export function Phone({ session, onLeave }: { session: Session; onLeave: () => void }) {
+export function Phone({ session, onLeave, onTutorial }: { session: Session; onLeave: () => void; onTutorial?: () => void }) {
   const qc = useQueryClient();
   const [app, setApp] = useState<string | null>(null);
   const [page, setPage] = useState(0);
@@ -116,11 +116,11 @@ export function Phone({ session, onLeave }: { session: Session; onLeave: () => v
 
   const ctxValue = useMemo<GameCtxValue>(() => ({
     snap: snap as Snap, code: session.code, token: session.token, act, sendChat, reactMessage, reactEvent, host, reportBug, busy: actMut.isPending,
-    openApp: (id: string) => setApp(id), leaveRoom: onLeave,
+    openApp: (id: string) => setApp(id), leaveRoom: onLeave, openTutorial: onTutorial ?? (() => {}),
     // Bug reports name the screen the player is actually standing on — the
     // app's display name, not its internal id, and never a stale screen.
     currentApp: APPS.find((a) => a.id === app)?.name ?? (snap?.room.phase === "lobby" ? "Room lobby" : "Home screen"), toast,
-  }), [snap, session.code, session.token, act, sendChat, reactMessage, reactEvent, host, reportBug, actMut.isPending, app, toast, onLeave]);
+  }), [snap, session.code, session.token, act, sendChat, reactMessage, reactEvent, host, reportBug, actMut.isPending, app, toast, onLeave, onTutorial]);
 
   // unread badges (per-device, stored locally)
   const [seenChat, setSeenChat] = useState(() => Number(localStorage.getItem(`kevin-mp-chat-${session.code}`) ?? 0));

@@ -14,6 +14,7 @@ export interface GameCtxValue {
   busy: boolean;
   openApp: (id: string) => void;
   leaveRoom: () => void;
+  openTutorial: () => void;
   currentApp: string;
   toast: (msg: string) => void;
 }
@@ -32,7 +33,7 @@ export const fmtPrice = (n: number) => {
   if (Math.abs(n) >= 10 || n === 0) return fmt(n);
   return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: n < 1 ? 4 : 2 });
 };
-export const BUILD_VERSION = "MP-1.0.0";
+export const BUILD_VERSION = "MP-1.2.0";
 export const fmtQty = (n: number) => (n < 1 ? n.toFixed(4) : n < 100 ? n.toFixed(2) : Math.round(n).toLocaleString("en-US"));
 
 export function Meter({ label, value, color, max = 100 }: { label: string; value: number; color: string; max?: number }) {

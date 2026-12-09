@@ -22,7 +22,7 @@ export function saveRooms(rooms: SavedRoom[]) {
   try { localStorage.setItem("kevin-mp-rooms", JSON.stringify(rooms.slice(0, 12))); } catch { /* storage full/blocked */ }
 }
 
-export function Lobby({ onSession }: { onSession: (s: Session) => void }) {
+export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; onBack?: () => void }) {
   const [mode, setMode] = useState<"create" | "join">("create");
   const [name, setName] = useState("");
   const [gender, setGender] = useState("Male");
@@ -64,6 +64,9 @@ export function Lobby({ onSession }: { onSession: (s: Session) => void }) {
 
   return (
     <div className="mx-auto w-full max-w-[430px] px-4 pt-6" style={{ paddingBottom: "max(7rem, calc(env(safe-area-inset-bottom) + 5.5rem))" }}>
+      {onBack && (
+        <button type="button" className="mb-4 rounded-xl px-3 py-1.5 text-sm font-medium" style={{ background: "var(--surface)", color: "var(--dim)", border: "1px solid var(--border)" }} onClick={onBack}>← Main menu</button>
+      )}
       <div className="flex items-center gap-3">
         <div className="flex h-12 w-12 items-center justify-center rounded-2xl" style={{ background: "var(--accent-dim)" }}>
           <PhoneIcon size={24} color="var(--accent)" />
