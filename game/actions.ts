@@ -368,5 +368,27 @@ export const Actions = {
     },
   }),
 
+  completeTutorial: defineAction({
+    description: "Marks the optional tutorial complete for this operator and grants the one-time starter bundle ($250 cash + one stocked burner). Server-tracked per operator: the first completion grants, every replay returns granted:false and changes nothing.",
+    request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
+    response: z.object({ granted: z.boolean(), tutorialDone: z.boolean(), balance: z.number(), burnerStock: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const L = await loadAuthed(db, args.code, args.token);
+      if (!L) throw new Error("Session not found — rejoin the room.");
+      const me = L.myState;
+      if (me.tutorialDone) {
+        return { granted: false, tutorialDone: true, balance: Math.round(me.balance), burnerStock: me.burnerStock ?? 0 };
+      }
+      me.tutorialDone = true;
+      me.balance += 250;
+      me.burnerStock = (me.burnerStock ?? 0) + 1;
+      await db.update(schema.players).set({ state: JSON.stringify(me) }).where(eq(schema.players.id, L.me.id));
+      await postMessage(db, L.room, `sys:${L.me.id}`, "Salvatore 'Sal' Romano", "Training's done. Starter bundle's on your desk: $250 and a stocked burner — spend it from the Basement when the heat needs somewhere to go. Don't spend it all in one place. Actually do. That's the job.");
+      ctx.invalidateQueries();
+      return { granted: true, tutorialDone: true, balance: Math.round(me.balance), burnerStock: me.burnerStock };
+    },
+  }),
+
   ...gameActions,
 } satisfies ActionsModule;

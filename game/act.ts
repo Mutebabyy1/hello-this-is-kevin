@@ -338,6 +338,23 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     return `Burner #${me.burnersSeason} live: heat −${shed}, federal file −3. The shed fades with each burner — the loop is closed by arithmetic.`;
   },
 
+  // Stocked burners (the tutorial starter bundle): the phone is already
+  // paid for, so spending one is free — but it rides the exact same shed
+  // ladder and the same 3-per-season cap as a bought burner.
+  async burnerUse(ac) {
+    const me = ac.me;
+    const season = seasonOf(ac.world, ac.day);
+    if (me.burnerSeason !== season) { me.burnerSeason = season; me.burnersSeason = 0; }
+    if ((me.burnerStock ?? 0) < 1) throw new Error("No stocked burner in hand — buy one above, or finish the tutorial for a free one.");
+    if (me.burnersSeason >= 3) throw new Error("Three burners a season is the ceiling — a fourth is a pattern, and patterns are probable cause. The stocked one keeps till next season.");
+    me.burnerStock--;
+    const shed = [12, 8, 5][me.burnersSeason] ?? 5;
+    me.burnersSeason++;
+    me.heat = clamp(me.heat - shed, 0, 100);
+    bumpFed(ac, me, -3, 0);
+    return `Stocked burner live: heat −${shed}, federal file −3. ${me.burnerStock} stocked burner${me.burnerStock === 1 ? "" : "s"} left in hand.`;
+  },
+
   async premiumLead(ac) {
     const me = ac.me;
     if (me.balance < 150) throw new Error("A premium lead costs $150.");

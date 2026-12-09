@@ -313,6 +313,8 @@ export interface PlayerState {
   ringtone: string;
   burnersSeason: number;
   burnerSeason: number;
+  burnerStock: number; // stocked burners (tutorial starter bundle) — spent free via burnerUse, same shed ladder + season cap as bought ones
+  tutorialDone: boolean; // starter-bundle reward already granted to this operator (server-side, once ever)
   chimeCushionSeason: number; // season the Chime Day-1 cushion landed
   lastRecap: { earned: number; calls: number; heatDelta: number; marketMove: string; day: number } | null;
   legacyPerks: string[];

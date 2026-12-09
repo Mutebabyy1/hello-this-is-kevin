@@ -211,7 +211,7 @@ export function newPlayer(profile: Profile): PlayerState {
     difficulty: "standard", pendingDifficulty: null,
     skills: {}, skillPoints: 0, upgrades: {}, utils: [], voiceModOn: false,
     ringtones: ["default"], ringtone: "default",
-    burnersSeason: 0, burnerSeason: 0, chimeCushionSeason: 0, lastRecap: null, legacyPerks: [],
+    burnersSeason: 0, burnerSeason: 0, burnerStock: 0, tutorialDone: false, chimeCushionSeason: 0, lastRecap: null, legacyPerks: [],
     silasState: "", silasStolen: 0, margaret: "", callbackDue: 0, danDue: 0,
     ricoUnlocked: false, decoySeason: 0, pleaRounds: 0, pleaOffer: 0, subpoenaDay: 0,
     poach: null, openHouse: null, staffVerticals: {}, contractActive: null, yogurt: 0,
