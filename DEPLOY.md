@@ -213,6 +213,14 @@ for real testers.
 - **Host says the build failed:** make sure the *whole folder* was
   uploaded, including `shim-sdk/`, `shim-privileged/`, `drizzle/`, and
   `bun.lock`.
+- **`/stats` loads but every password submit fails:** the stats page
+  depends on the support files agreeing with each other — re-upload
+  `server.ts`, `lib/`, `shim-sdk/`, `shim-privileged/`, and `game/` as
+  ONE set from the same package (a folder-by-folder upload that mixes
+  versions is the known cause), then check the host's deploy logs for
+  the boot line `[stats] owner stats enabled — privileged dispatch
+  verified at boot.` If instead the logs show `owner stats self-check
+  FAILED`, the error printed there is the real cause.
 - **A tester "lost" their operator:** their session lives in their
   browser — a cleared cache or a different browser means rejoining the
   room as a new operator. The room itself is still on the server.
