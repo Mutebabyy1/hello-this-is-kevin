@@ -206,7 +206,7 @@ export function newPlayer(profile: Profile): PlayerState {
     center: { stage: 0, pieces: [], staff: [], name: "", independent: false },
     lifestyle: [], titles: [], lawyerTier: 0, fixerAccess: false, hasInsurance: false,
     confiscated: [], graceDays: 3, whisperLeft: 2, duoInvite: null, loans: [],
-    stance: {}, receipts: [], seasonEarned: 0, endedSeason: 0, momThreadDay: 0, journalistTalked: 0, appealFund: 0,
+    stance: {}, receipts: [], seasonEarned: 0, seasonCaptures: 0, seasonRugPulls: 0, endedSeason: 0, momThreadDay: 0, journalistTalked: 0, appealFund: 0,
     evidence: [], notes: {}, pendingOffshore: [],
     difficulty: "standard", pendingDifficulty: null,
     skills: {}, skillPoints: 0, upgrades: {}, utils: [], voiceModOn: false,
@@ -225,7 +225,7 @@ export function newPlayer(profile: Profile): PlayerState {
 export function netWorth(world: WorldState, p: PlayerState): number {
   let nw = p.balance + p.offshore.caymans + p.offshore.panama + p.offshore.dubai + (p.offshore.okafor ?? 0);
   for (const [sym, pos] of Object.entries(p.portfolio)) { const a = world.market[sym]; if (a) nw += pos.qty * a.price; }
-  for (const [sym, s] of Object.entries(p.shorts)) { const a = world.market[sym]; if (a) nw -= s.qty * a.price; }
+  for (const [sym, s] of Object.entries(p.shorts)) { const a = world.market[sym]; if (a) nw += s.margin + (s.entry - a.price) * s.qty; } // short equity: margin back plus P&L
   nw += p.center.stage * 4000 + p.center.pieces.length * 1200;
   return Math.round(nw);
 }
@@ -274,7 +274,16 @@ const NAME_ROTATION: Record<string, string[]> = {
 };
 
 export function genQueue(world: WorldState, p: PlayerState, playerId: number, dayIndex: number) {
-  if (isWeekend(dayIndex) || p.status === "jailed" || p.status === "lifer") { p.queue = []; return; }
+  // Bought and inbound leads are not daily queue filler: they survive the
+  // rollover until worked or expired, instead of vanishing overnight with
+  // the money that bought them. The daily random queue still turns over.
+  const carried = p.queue.filter((q) =>
+    (q.premium || q.inbound) && (q.expiresDay === undefined || q.expiresDay >= dayIndex)
+    && !world.blacklist.some((b) => b.personaKey === q.personaKey));
+  if (isWeekend(dayIndex) || p.status === "jailed" || p.status === "lifer" || p.status === "fugitive") {
+    p.queue = p.status === "free" ? carried : [];
+    return;
+  }
   const keys = Object.keys(PERSONA_MAP).filter((k) => {
     if (SCHEDULED_ONLY.has(k)) return false;
     const pool = world.pool[k]; if (!pool) return false;
@@ -315,26 +324,30 @@ export function genQueue(world: WorldState, p: PlayerState, playerId: number, da
     if (q) p.queue.push({ id: `qk${dayIndex}-${playerId}`, personaKey: "quick", name: q.name, hint: q.hint, kind: "Dead Air", quick: qk });
   }
   // story scheduling: Margaret's callback, Dan Ellis, the Silas rematch, Voss
-  if (p.callbackDue === dayIndex) {
-    p.queue.unshift({ id: `cb${dayIndex}-${playerId}`, personaKey: "callback", name: "Margaret Ellis", hint: "It's Margaret. From the Medicare call. She remembers you.", kind: "Medicare", inbound: true });
+  // Story calls land on their due day OR the next working day after it —
+  // a due date that fell on a weekend, a jail stint, or a missed queue
+  // must not silently delete the arc (exact-day equality did exactly that).
+  if (p.callbackDue > 0 && p.callbackDue <= dayIndex && p.margaret === "closed" && !carried.some((q) => q.personaKey === "callback")) {
+    p.queue.unshift({ id: `cb${dayIndex}-${playerId}`, personaKey: "callback", name: "Margaret Ellis", hint: "It's Margaret. From the Medicare call. She remembers you.", kind: "Medicare", inbound: true, expiresDay: dayIndex + 2 });
   }
-  if (p.danDue === dayIndex) {
-    p.queue.unshift({ id: `dan${dayIndex}-${playerId}`, personaKey: "dad", name: "Dan Ellis", hint: "Margaret's son. He did the math on your Medicare call. He is NOT calm.", kind: "Warranty", nameOverride: "Dan Ellis", inbound: true });
+  if (p.danDue > 0 && p.danDue <= dayIndex && !carried.some((q) => q.nameOverride === "Dan Ellis")) {
+    p.queue.unshift({ id: `dan${dayIndex}-${playerId}`, personaKey: "dad", name: "Dan Ellis", hint: "Margaret's son. He did the math on your Medicare call. He is NOT calm.", kind: "Warranty", nameOverride: "Dan Ellis", inbound: true, expiresDay: dayIndex + 2 });
   }
   if ((p.silasState === "caught" || p.silasState === "robbed") && dayIndex >= 6 && !p.stance["silas2done"]) {
-    p.queue.unshift({ id: `s2${dayIndex}-${playerId}`, personaKey: "silas2", name: "Silas Crowe", hint: "The rematch. He remembers everything — including what he took.", kind: "Crypto", inbound: true });
+    if (!carried.some((q) => q.personaKey === "silas2")) p.queue.unshift({ id: `s2${dayIndex}-${playerId}`, personaKey: "silas2", name: "Silas Crowe", hint: "The rematch. He remembers everything — including what he took.", kind: "Crypto", inbound: true, expiresDay: dayIndex + 3 });
   }
   // emotional arcs: a lonely regular calls YOU — loneliness is a dial tone
   for (const key of Object.keys(p.regulars)) {
     const emo = emoOf(world, key);
     if (emo.e === "loneliness" && emo.i >= 40 && !p.queue.some((q) => q.personaKey === key)) {
       const persona = PERSONA_MAP[key];
-      if (persona) p.queue.unshift({ id: `ln${dayIndex}-${playerId}-${key}`, personaKey: key, name: persona.name, hint: `${persona.name} called the office asking for you by voice. Not about business. Loneliness is a dial tone — answer carefully.`, kind: persona.vertical, inbound: true });
+      if (persona && !carried.some((q) => q.personaKey === key)) p.queue.unshift({ id: `ln${dayIndex}-${playerId}-${key}`, personaKey: key, name: persona.name, hint: `${persona.name} called the office asking for you by voice. Not about business. Loneliness is a dial tone — answer carefully.`, kind: persona.vertical, inbound: true, expiresDay: dayIndex + 1 });
     }
   }
   if (p.fedCase >= 55 && Math.random() < 0.3) {
-    p.queue.unshift({ id: `voss${dayIndex}-${playerId}`, personaKey: "voss", name: "Unknown Number", hint: "A calm voice that already knows your name. A federal 'courtesy call' — every word is evidence either way.", kind: "Federal", inbound: true });
+    if (!carried.some((q) => q.personaKey === "voss")) p.queue.unshift({ id: `voss${dayIndex}-${playerId}`, personaKey: "voss", name: "Unknown Number", hint: "A calm voice that already knows your name. A federal 'courtesy call' — every word is evidence either way.", kind: "Federal", inbound: true, expiresDay: dayIndex + 1 });
   }
+  for (const q of carried) if (!p.queue.some((x) => x.id === q.id)) p.queue.push(q);
 }
 
 // ---------- coworker / bloc helpers ----------

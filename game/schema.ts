@@ -65,6 +65,21 @@ export const messages = sqliteTable("messages", {
     .$defaultFn(() => new Date()),
 });
 
+// Internal diagnostics only. Rows record that a provably invalid stored
+// value was normalized (scope/path/code, never the value itself); no action
+// exposes this table to players.
+export const repairLog = sqliteTable("repair_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  roomId: integer("room_id"),
+  playerId: integer("player_id"),
+  scope: text("scope").notNull(),
+  path: text("path").notNull(),
+  code: text("code").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // One-redemption lineage registry (SP adaptation): an SP import code or a
 // first-timer bonus identity can be claimed exactly once, ever, server-wide.
 // SP keyed this per device; a server has no device identity, so imports key

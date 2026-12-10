@@ -2,7 +2,7 @@
 // NPC floor accrual, day rollover (quota law, jail, center income, drafts,
 // auctions), and season rollover (awards ceremony, legacy cards).
 
-import { CHALLENGE_POOL, CONTRACT_POOL, COWORKERS, EARNINGS_BLURBS, FAVOR_POOL, HOLIDAYS, OFFICE_EVENTS, PERSONA_MAP, STICKY_NOTES, WEATHERS, bankById } from "./content";
+import { CHALLENGE_POOL, CONTRACT_POOL, COWORKERS, EARNINGS_BLURBS, FAVOR_POOL, OFFICE_EVENTS, PERSONA_MAP, STICKY_NOTES, WEATHERS, bankById, holidayFor } from "./content";
 import {
 DAY_MIN, SEASON_MAX, SEASON_MIN, clamp, coworkerName, dateKey, dateLabel, dateOf, dayIndexOf, decayEmotions, emoOf, feel, genQueue, isWeekend, minuteOfDay, money, pick, quotaToday, quotaWithMood, ri, rnd,
 rollScriptOptions, seasonDayOf, seasonOf, tableGoalFor,
@@ -72,19 +72,20 @@ function marketTick(tc: TickCtx) {
       if (!hit) return true;
       if (o.side === "buy") {
         const cost = o.qty * a.price * 1.005;
-        if (p.balance >= cost) {
-          p.balance -= cost;
-          const cur = p.portfolio[o.sym] ?? { qty: 0, avg: 0 };
-          cur.avg = (cur.avg * cur.qty + a.price * o.qty) / (cur.qty + o.qty); cur.qty += o.qty;
-          p.portfolio[o.sym] = cur;
-          tc.msg(`sys:${tp.id}`, "Margin Desk", `Limit BUY filled: ${o.qty} ${o.sym} @ ${money(a.price)}.`);
-        }
+        if (p.balance < cost) return true; // resting: a limit order the balance can't cover yet is not a cancelled order
+        p.balance -= cost;
+        const cur = p.portfolio[o.sym] ?? { qty: 0, avg: 0 };
+        cur.avg = (cur.avg * cur.qty + a.price * 1.005 * o.qty) / (cur.qty + o.qty); cur.qty += o.qty;
+        p.portfolio[o.sym] = cur;
+        tc.msg(`sys:${tp.id}`, "Margin Desk", `Limit BUY filled: ${o.qty} ${o.sym} @ ${money(a.price)}.`);
       } else {
         const cur = p.portfolio[o.sym];
-        if (cur && cur.qty >= o.qty) {
-          cur.qty -= o.qty; p.balance += o.qty * a.price * 0.995;
-          tc.msg(`sys:${tp.id}`, "Margin Desk", `Limit SELL filled: ${o.qty} ${o.sym} @ ${money(a.price)}.`);
-        }
+        if (!cur || cur.qty < o.qty) return true; // resting until the position can cover it
+        cur.qty -= o.qty;
+        const proceeds = o.qty * a.price * 0.995;
+        if (a.kind === "coin" && a.pool !== undefined) { const paid = Math.min(proceeds, a.pool); a.pool -= paid; p.balance += paid; }
+        else p.balance += proceeds;
+        tc.msg(`sys:${tp.id}`, "Margin Desk", `Limit SELL filled: ${o.qty} ${o.sym} @ ${money(a.price)}.`);
       }
       return false;
     });
@@ -112,18 +113,66 @@ function coworkerTick(tc: TickCtx) {
   }
 }
 
+export function plaqueId(w: WorldState): number {
+  return w.plaques.reduce((m, p) => Math.max(m, p.id), 0) + 1;
+}
+// Legacy perks cash in on Day 1 of the incoming season — which is the
+// rollover moment itself. (They used to be banked by seasonEnd AFTER the
+// player loop's Day-1 cash-in had already run, so every perk landed a
+// full season late.) Rug Royalty becomes a stance flag the next coin
+// launch actually consumes.
+export function cashLegacyPerks(tc: TickCtx, tp: TickPlayer) {
+  const p = tp.state;
+  for (const perk of p.legacyPerks) {
+    if (perk.startsWith("Seed Money")) { p.balance += 500; tc.msg(`sys:${tp.id}`, "Legacy", "Seed Money perk: +$500 from last season's legend. Spend it louder this time."); }
+    if (perk.startsWith("Ghost Start")) { p.fedCase = clamp(p.fedCase - 10, 0, 130); tc.msg(`sys:${tp.id}`, "Legacy", "Ghost Start perk: the new season's case file opens 10 points cooler."); }
+    if (perk.startsWith("Floor Legend")) { p.cred = clamp(p.cred + 5, 0, 100); }
+    if (perk.startsWith("Rug Royalty")) { p.stance["rugRoyalty"] = 1; tc.msg(`sys:${tp.id}`, "Legacy", "Rug Royalty perk banked: your next coin launch opens at +10 hype."); }
+  }
+  p.legacyPerks = [];
+}
+
 function seasonEnd(tc: TickCtx, endedSeason: number) {
   const w = tc.world;
   const ps = tc.players;
   const byEarned = [...ps].sort((a, b) => b.state.seasonEarned - a.state.seasonEarned);
   const top = byEarned[0];
-  if (top) w.plaques.push({ id: Date.now() + 1, title: "Biggest Bag", holder: top.state.profile.name, detail: `${money(top.state.seasonEarned)} earned in Season ${endedSeason}`, season: endedSeason });
-  const lastFree = ps.filter((p) => p.state.captures === 0).sort((a, b) => b.state.seasonEarned - a.state.seasonEarned)[0];
-  if (lastFree) w.plaques.push({ id: Date.now() + 2, title: "Last Free", holder: lastFree.state.profile.name, detail: `Never caught through Season ${endedSeason}`, season: endedSeason });
-  const rug = [...ps].sort((a, b) => b.state.stats.rugPulls - a.state.stats.rugPulls)[0];
-  if (rug && rug.state.stats.rugPulls > 0) w.plaques.push({ id: Date.now() + 3, title: "Rug King", holder: rug.state.profile.name, detail: `${rug.state.stats.rugPulls} rug pulls and counting`, season: endedSeason });
+  if (top && top.state.seasonEarned > 0) w.plaques.push({ id: plaqueId(w), title: "Biggest Bag", holder: top.state.profile.name, detail: `${money(top.state.seasonEarned)} earned in Season ${endedSeason}`, season: endedSeason });
+  // Season-scoped, like the awards themselves: a capture three seasons ago
+  // does not disqualify a clean season, and last season's rug pulls do not
+  // re-win this season's crown. Older saves without the counters fall back
+  // to the lifetime totals for this one transition, then reset clean.
+  const seasonCaptures = (p: PlayerState) => p.seasonCaptures ?? p.captures;
+  const seasonRugs = (p: PlayerState) => p.seasonRugPulls ?? p.stats.rugPulls;
+  const lastFree = ps.filter((p) => seasonCaptures(p.state) === 0).sort((a, b) => b.state.seasonEarned - a.state.seasonEarned)[0];
+  if (lastFree) w.plaques.push({ id: plaqueId(w), title: "Last Free", holder: lastFree.state.profile.name, detail: `Never caught through Season ${endedSeason}`, season: endedSeason });
+  const rug = [...ps].sort((a, b) => seasonRugs(b.state) - seasonRugs(a.state))[0];
+  if (rug && seasonRugs(rug.state) > 0) w.plaques.push({ id: plaqueId(w), title: "Rug King", holder: rug.state.profile.name, detail: `${seasonRugs(rug.state)} rug pull${seasonRugs(rug.state) === 1 ? "" : "s"} in Season ${endedSeason}`, season: endedSeason });
   const ghost = [...ps].sort((a, b) => a.state.fedCase - b.state.fedCase)[0];
-  if (ghost) ghost.state.titles.push("The Ghost");
+  if (ghost && !ghost.state.titles.includes("The Ghost")) ghost.state.titles.push("The Ghost");
+  // Escrow does not strand at the boundary: an untaken pot, unsettled bets,
+  // and unclaimed bounties refund their posters/contributors in full.
+  if (w.pot && !w.pot.done && w.pot.total > 0) {
+    for (const [pid, amt] of Object.entries(w.pot.contributions)) {
+      const holder = ps.find((x) => x.id === Number(pid));
+      if (holder && amt > 0) holder.state.balance += amt;
+    }
+    tc.ev("system", `🏆 POT REFUNDED — nobody closed a corporate op in Season ${endedSeason}, so the ${money(w.pot.total)} pot went back to its contributors.`, {});
+  }
+  w.pot = null;
+  for (const bet of w.bets) {
+    if (bet.settled) continue;
+    bet.settled = true; bet.winnerName = "refunded — season ended";
+    const creator = ps.find((x) => x.id === bet.creatorId);
+    if (creator) creator.state.balance += bet.stake;
+    for (const e of bet.entries) { const holder = ps.find((x) => x.id === e.playerId); if (holder) holder.state.balance += bet.stake; }
+  }
+  for (const bounty of w.bounties) {
+    if (bounty.claimedBy) continue;
+    const poster = ps.find((x) => x.id === bounty.posterId);
+    if (poster) poster.state.balance += bounty.amount;
+  }
+  w.bounties = w.bounties.filter((b) => b.claimedBy);
   for (const tp of ps) {
     const p = tp.state;
     w.legacyCards.push({ playerName: p.profile.name, season: endedSeason, earned: p.seasonEarned, biggestBag: p.stats.biggestBag, captures: p.captures, ending: p.status === "lifer" ? "Serving life" : p.status === "fugitive" ? "On the run" : p.status === "jailed" ? "Inside" : "Still free" });
@@ -132,9 +181,10 @@ function seasonEnd(tc: TickCtx, endedSeason: number) {
     // 7-day season; it scales with the ending season's length so the bar
     // means the same season at 14–30 days.
     const seedBar = Math.round((10000 * w.seasonLen) / 7);
-    const perk = p.captures === 0 ? "Ghost Start — the new season opens with a cooler case file (−10 federal case)" : p.seasonEarned >= seedBar ? "Seed Money — +$500 waiting on Day 1 of the new season" : p.stats.rugPulls > 0 ? "Rug Royalty — your next coin opens at +10 hype" : "Floor Legend — +5 cred to open the new season";
+    const perk = seasonCaptures(p) === 0 ? "Ghost Start — the new season opens with a cooler case file (−10 federal case)" : p.seasonEarned >= seedBar ? "Seed Money — +$500 waiting on Day 1 of the new season" : seasonRugs(p) > 0 ? "Rug Royalty — your next coin opens at +10 hype" : "Floor Legend — +5 cred to open the new season";
     if (!p.legacyPerks.includes(perk) && p.legacyPerks.length < 3) p.legacyPerks.push(perk);
-    p.seasonEarned = 0; p.endedSeason = endedSeason;
+    p.seasonEarned = 0; p.seasonCaptures = 0; p.seasonRugPulls = 0; p.endedSeason = endedSeason;
+    cashLegacyPerks(tc, tp); // Day 1 of the incoming season is now
     // Strikes are a SEASON stat, like seasonEarned: the count resets with
     // the quotas and the draft. (They used to carry across the boundary, so
     // a Season-2 operator opened at "Strike 8" with no stated limit — the
@@ -204,7 +254,7 @@ function dayRollover(tc: TickCtx, newDay: number) {
   // daily challenge + Basement contracts + favors board refresh
   w.challenge = isWeekend(newDay) ? null : { ...pick(CHALLENGE_POOL), day: newDay };
   w.contracts = [0, 1, 2].map((i) => ({ id: newDay * 10 + i, ...CONTRACT_POOL[(newDay + i) % CONTRACT_POOL.length]! }));
-  w.favors = [0, 1].map((i) => { const f = FAVOR_POOL[(newDay * 2 + i) % FAVOR_POOL.length]!; return { id: newDay * 10 + i, fromId: f.from, text: f.text, reward: f.reward, day: newDay }; });
+  w.favors = [0, 1].map((i) => { const f = FAVOR_POOL[(newDay * 2 + i) % FAVOR_POOL.length]!; return { id: newDay * 10 + i, fromId: f.from, text: f.text, reward: f.reward, day: newDay, heat: f.heat, cred: f.cred, stance: f.stance }; });
   // the rival floor grows too (and faster once Sal IS the rival)
   w.rivalNetWorth += ri(700, 3600) + (w.rivalSal ? 1400 : 0);
   if (Math.random() < 0.22) tc.ev("news", `🏢 RIVAL FLOOR — ${w.rivalName} posts another strong day. Their board says ${money(w.rivalNetWorth)} and climbing. Somebody over there is eating.`, {});
@@ -248,7 +298,7 @@ function dayRollover(tc: TickCtx, newDay: number) {
     tc.ev("news", `🎯 TABLE GOAL HIT — the room banked ${money(w.tableGoal.progress)}. The task force mysteriously loses its overtime budget. Shared federal pressure drops.`, { tableGoal: true });
   }
   // holiday table event (#57)
-  const hol = HOLIDAYS[dateKey(newDay)];
+  const hol = holidayFor(dateKey(newDay));
   if (hol && w.holidayDay !== newDay) {
     w.holidayDay = newDay;
     tc.ev("news", `🎉 ${hol} — Sal's throwing a floor party after shift. Gift a coworker or a partner today; the room remembers who showed up generous.`, { holiday: hol });
@@ -324,7 +374,7 @@ function dayRollover(tc: TickCtx, newDay: number) {
         const jk = pend.jur as keyof PlayerState["offshore"];
         p.offshore[jk] += pend.amount;
         p.pendingOffshore = p.pendingOffshore.filter((x) => x !== pend);
-        tc.msg(`sys:${tp.id}`, "Offshore Desk", `${money(pend.amount)} landed in ${pend.jur === "panama" ? "Panama" : pend.jur}. Slow paper, safe paper.`);
+        tc.msg(`sys:${tp.id}`, "Offshore Desk", `${money(pend.amount)} landed in ${({ panama: "Panama", caymans: "the Caymans", dubai: "Dubai" } as Record<string, string>)[pend.jur] ?? pend.jur}. Slow paper, safe paper.`);
       }
     }
     if (newDay % 7 === 0) {
@@ -338,16 +388,9 @@ function dayRollover(tc: TickCtx, newDay: number) {
     }
     // --- pending difficulty takes effect with the new day (locked mid-day, SP) ---
     if (p.pendingDifficulty) { p.difficulty = p.pendingDifficulty; p.pendingDifficulty = null; }
-    // --- legacy perks cash in on Day 1 of a new season (SP NG+) ---
-    if (seasonDayOf(w, newDay) === 1 && p.legacyPerks.length > 0 && seasonNow > 1) {
-      for (const perk of p.legacyPerks) {
-        if (perk.startsWith("Seed Money")) { p.balance += 500; tc.msg(`sys:${tp.id}`, "Legacy", "Seed Money perk: +$500 from last season's legend. Spend it louder this time."); }
-        if (perk.startsWith("Ghost Start")) { p.fedCase = clamp(p.fedCase - 10, 0, 130); tc.msg(`sys:${tp.id}`, "Legacy", "Ghost Start perk: the new season's case file opens 10 points cooler."); }
-        if (perk.startsWith("Floor Legend")) { p.cred = clamp(p.cred + 5, 0, 100); }
-        if (perk.startsWith("Rug Royalty")) tc.msg(`sys:${tp.id}`, "Legacy", "Rug Royalty perk banked: your next coin launch opens at +10 hype.");
-      }
-      p.legacyPerks = [];
-    }
+    // --- legacy perks banked by older builds cash in on Day 1 (new perks
+    // cash inside seasonEnd, at the same rollover moment) ---
+    if (seasonDayOf(w, newDay) === 1 && p.legacyPerks.length > 0 && seasonNow > 1) cashLegacyPerks(tc, tp);
     // --- Vex settlement: yesterday's analyst tip, graded ---
     if (p.vex.pendingSym && p.vex.pendingDay < newDay) {
       const a = w.market[p.vex.pendingSym];
@@ -369,6 +412,21 @@ function dayRollover(tc: TickCtx, newDay: number) {
       const member = pick(p.crew);
       p.poach = { coworkerId: member.coworkerId, offer: member.wage * 12, day: newDay };
       tc.msg(`sys:${tp.id}`, "Crew Group Chat", `${coworkerName(member.coworkerId)}: "so… Ninth Street offered me ${money(p.poach.offer)} to jump. i haven't said yes. i'm telling you first because that's what this is." (Counter-offer or let them walk — Floor screen.)`);
+    }
+    // A subpoena ignored for two days stops being ignorable.
+    if (p.subpoenaDay > 0 && newDay > p.subpoenaDay + 2) {
+      p.subpoenaDay = 0; p.fedCase = clamp(p.fedCase + 8, 0, 130);
+      tc.msg(`sys:${tp.id}`, "Process Server", "The subpoena you ignored just became a contempt notation. Federal case +8. Paperwork always collects.");
+    }
+    // A lobby candidate left waiting two days goes home.
+    if (p.openHouse && p.stance["openHouseDay"] && newDay > p.stance["openHouseDay"] + 2) {
+      tc.msg(`sys:${tp.id}`, "Crew Group Chat", `${p.openHouse.name} waited in the lobby for two days and left. Candidates are people, apparently.`);
+      p.openHouse = null;
+    }
+    // A poach offer left hanging expires; the crew member stays, this time.
+    if (p.poach && newDay > p.poach.day + 2) {
+      tc.msg(`sys:${tp.id}`, "Crew Group Chat", `${coworkerName(p.poach.coworkerId)}: "ninth street's offer expired. guess i'm still here. don't make it weird."`);
+      p.poach = null;
     }
     if (p.status === "free" && Math.random() < 0.3) {
       const lines = [
@@ -401,7 +459,7 @@ function dayRollover(tc: TickCtx, newDay: number) {
       const q = quotaWithMood(p.tier, prevMoodKind);
       if (p.todayEarned >= q) {
         p.daysMet++;
-        if (p.daysMet % 2 === 0) { p.tier++; tc.msg(`sys:${tp.id}`, "Salvatore 'Sal' Romano", `Tier ${p.tier} now. Quota's ${money(quotaToday(w, p.tier))} — and before you cry, payouts just went up 15% again. That's the law of this floor.`); }
+        if (p.daysMet % 2 === 0 && p.tier < 100) { p.tier++; tc.msg(`sys:${tp.id}`, "Salvatore 'Sal' Romano", `Tier ${p.tier} now. Quota's ${money(quotaToday(w, p.tier))} — and before you cry, payouts just went up 15% again. That's the law of this floor.`); }
       } else if (p.todayEarned > 0 || prevDay >= 2) {
         p.strikes++; p.cred = clamp(p.cred - 5, 0, 100);
         tc.msg(`sys:${tp.id}`, "Salvatore 'Sal' Romano", `Day ${prevDay} (${dateLabel(prevDay)}): quota was ${money(q)}, you brought ${money(p.todayEarned)}. Strike ${p.strikes} this season — cred −5, now ${Math.round(p.cred)}. Strikes cost cred only: there's no strike limit and I don't fire operators over them, and the count resets each season. The floor notices, ${p.profile.name.split(" ")[0]}.`);
@@ -415,7 +473,10 @@ function dayRollover(tc: TickCtx, newDay: number) {
     // center daily P&L
     if (p.center.stage > 0) {
       let income = p.center.stage * 260 + p.center.pieces.length * 90 + p.center.staff.length * 140;
-      const costs = p.center.stage * 150 + p.center.staff.length * 110;
+      // Staff wages are the wages on the crew cards, not a flat invented
+      // number: a $160/day hire staffing a desk that earns $140 loses money.
+      const wages = p.center.staff.reduce((sum, cid) => sum + (p.crew.find((c) => c.coworkerId === cid)?.wage ?? 110), 0);
+      const costs = p.center.stage * 150 + wages;
       // department specialization (SP): 3+ staff in one vertical = that dept hums
       const vertCounts: Record<string, number> = {};
       for (const cid of p.center.staff) { const v = p.staffVerticals[cid]; if (v) vertCounts[v] = (vertCounts[v] ?? 0) + 1; }
@@ -428,6 +489,13 @@ function dayRollover(tc: TickCtx, newDay: number) {
     // insurance premiums (#43)
     if (p.hasInsurance && tc.world.insuranceMembers.includes(tp.id)) {
       if (p.balance >= 60) { p.balance -= 60; tc.world.insurancePool += 60; }
+      else {
+        // An unpaid premium lapses the policy — coverage is not free
+        // because the balance happened to be short at rollover.
+        p.hasInsurance = false;
+        tc.world.insuranceMembers = tc.world.insuranceMembers.filter((id) => id !== tp.id);
+        tc.msg(`sys:${tp.id}`, "Mutual Pool", "Your $60 premium bounced, so the policy lapsed. The pool covers members who pay into it. Rejoin from the Floor when the balance can carry it.");
+      }
     }
     // SoFi-style drip handled by bank perk at action time; loans due
     for (const loan of [...p.loans]) {
@@ -435,6 +503,11 @@ function dayRollover(tc: TickCtx, newDay: number) {
         p.cred = clamp(p.cred - 8, 0, 100);
         tc.msg(`sys:${tp.id}`, "Collections", `You defaulted on ${money(loan.amount)} owed to ${loan.otherName}. Your cred on this floor took the hit.`);
         p.loans = p.loans.filter((l) => l.id !== loan.id);
+        const lender = tc.players.find((x) => x.id === loan.otherId);
+        if (lender) {
+          lender.state.loans = lender.state.loans.filter((l) => l.id !== loan.id);
+          tc.msg(`sys:${lender.id}`, "Collections", `${p.profile.name} defaulted on the ${money(loan.amount)} they owed you. The paper is worthless; the receipt is forever.`);
+        }
       }
     }
     if (p.graceDays > 0) p.graceDays--;
@@ -466,8 +539,8 @@ function dayRollover(tc: TickCtx, newDay: number) {
     const free = tc.players.filter((p) => p.state.status === "free");
     if (free.length > 0) {
       const target = pick(free);
-      target.state.queue.unshift({ id: `jr${newDay}-${target.id}`, personaKey: "journalist", name: "Unknown Number", hint: "A woman asking questions. Careful — the exposé meter is real.", kind: "Journalist" });
-      tc.msg(`sys:${target.id}`, "Unknown Number", "Voicemail: 'This is Dana Reyes, the Gazette. I'm writing about the call floor. Call me back — or don't. Both say something.'");
+      target.state.queue.unshift({ id: `jr${newDay}-${target.id}`, personaKey: "journalist", name: "Unknown Number", hint: "A woman asking questions. Careful — the exposé meter is real.", kind: "Journalist", inbound: true, expiresDay: newDay + 1 });
+      tc.msg(`sys:${target.id}`, "Unknown Number", "Voicemail: 'This is June Park, the Gazette. I'm writing about the call floor. Call me back — or don't. Both say something.'");
     }
   }
   // player-coin dividends + the whale (SP): established coins pay holders out
@@ -540,6 +613,25 @@ function dayRollover(tc: TickCtx, newDay: number) {
 export function tick(tc: TickCtx) {
   const w = tc.world;
   if (tc.phase !== "live") { w.lastTickMs = Date.now(); return; }
+  // A verb can advance the clock across midnight (a call that ends at
+  // 9:08 PM game time). The day boundary it crossed still owes its
+  // rollover — scriptDay is the marker of the last rollover that ran,
+  // so any day the clock is in beyond it gets processed first, in order.
+  let guardPending = 0;
+  while (w.scriptDay > 0 && w.scriptDay < dayIndexOf(w.clockMin) && guardPending++ < 40) {
+    dayRollover(tc, w.scriptDay + 1);
+  }
+  // A call left open for three game hours is a dead line, not a hostage
+  // situation for the shared persona pool.
+  for (const tp of tc.players) {
+    const call = tp.state.activeCall;
+    if (call && w.clockMin - call.startedMin > 180) {
+      tp.state.activeCall = null;
+      const pool = w.pool[call.personaKey];
+      if (pool && pool.busyBy === tp.id) { pool.busyBy = null; pool.cooldownUntil = Math.max(pool.cooldownUntil, w.clockMin + 60); }
+      tc.msg(`sys:${tp.id}`, "Burner Phone", `The line to ${call.name} went dead hours ago. The number cools off; so do you.`);
+    }
+  }
   const now = Date.now();
   const elapsedSec = (now - w.lastTickMs) / 1000;
   if (elapsedSec <= 0) return;
@@ -567,7 +659,7 @@ export function tick(tc: TickCtx) {
         const winner = tc.players.find((p) => p.id === Number(win[0]));
         if (winner) {
           const persona = PERSONA_MAP[w.auction.personaKey]!;
-          winner.state.queue.unshift({ id: `auc${newDay()}`, personaKey: w.auction.personaKey, name: persona.name, hint: persona.hint, kind: persona.vertical });
+          winner.state.queue.unshift({ id: `auc${newDay()}`, personaKey: w.auction.personaKey, name: persona.name, hint: persona.hint, kind: persona.vertical, premium: true, expiresDay: newDay() + 2 });
           tc.ev("system", `🐋 AUCTION CLOSED — ${winner.state.profile.name} won the Whale lead for ${money(win[1])}.`, {}, winner.id);
         }
       }
@@ -580,7 +672,7 @@ export function tick(tc: TickCtx) {
       const top = shreds[0];
       if (top) {
         const tp = tc.players.find((p) => p.id === Number(top[0]));
-        if (tp) { tp.state.balance += 300; tp.state.titles.push("Fastest Shredder"); tc.ev("news", `🗑️ RAID NIGHT — the syndicate center got hit. ${tp.state.profile.name} shredded fastest and saved the worst of it (+$300 salvage). The rest is evidence now.`, {}, tp.id); }
+        if (tp) { tp.state.balance += 300; if (!tp.state.titles.includes("Fastest Shredder")) tp.state.titles.push("Fastest Shredder"); tc.ev("news", `🗑️ RAID NIGHT — the syndicate center got hit. ${tp.state.profile.name} shredded fastest and saved the worst of it (+$300 salvage). The rest is evidence now.`, {}, tp.id); }
       }
       w.fedPressure = clamp(w.fedPressure - 15, 0, 100);
     }

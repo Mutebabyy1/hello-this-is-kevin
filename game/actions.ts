@@ -12,9 +12,15 @@ import {
 clamp, dateLabel, dayIndexOf, emoRead, floorClimate, genQueue, isWeekend, netWorth, newPlayer, newWorld,
 payoutMult, quotaFor, quotaToday, seasonDayOf, seasonOf, timeLabel,
 } from "./engine";
-import { loadAuthed, loadRoom, parseWorld, postEvent, postMessage, runTick, saveAll, type DB } from "./roomio";
+import { loadAuthed, loadRoom, postEvent, postMessage, runTick, saveAll, withRoomLock, type DB } from "./roomio";
+import { safeJsonRecord } from "./heal";
 import { gameActions, personaFor } from "./act";
 import type { Profile } from "./types";
+
+// Static snapshot metadata (banks/personas/scripts/…) is ~72% of every
+// 2.5s poll payload and never changes within a build. The client caches it
+// and sends this version back; the server then omits the block entirely.
+const META_VERSION = "mp-1.4.0";
 
 function roomCode(): string {
   const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -76,10 +82,14 @@ async function hashKey(prefix: string, material: string): Promise<string> {
   return `${prefix}:${hex}`;
 }
 async function claimLineage(db: DB, key: string): Promise<boolean> {
-  const found = await db.select().from(schema.lineage).where(eq(schema.lineage.key, key)).limit(1);
-  if (found[0]) return false;
-  await db.insert(schema.lineage).values({ key, claimedAt: Date.now() });
-  return true;
+  // Atomic claim: insert-or-ignore on the primary key, so two simultaneous
+  // redemptions of the same code/identity can never both win (the old
+  // select-then-insert let both racers see "unclaimed").
+  const inserted = await db.insert(schema.lineage)
+    .values({ key, claimedAt: Date.now() })
+    .onConflictDoNothing({ target: schema.lineage.key })
+    .returning({ key: schema.lineage.key });
+  return inserted.length > 0;
 }
 
 export function decodeSpSave(code: string): Record<string, unknown> | null {
@@ -112,9 +122,20 @@ const profileSchema = z.object({
   name: z.string().trim().min(1).max(40),
   gender: z.string().max(20).default("Male"),
   skin: z.string().max(12).default("#d69a63"),
-  bankId: z.string().max(24).default("chime"),
+  bankId: z.enum(["chime", "chase", "wells", "bofa", "capone", "cashapp", "navyfed", "sofi"]).default("chime"),
   hometown: z.string().trim().min(1).max(60).default("Connellsville, PA"),
 });
+
+// Chime's Day-1 cushion lands for operators who START on Day 1 too — the
+// rollover grant alone meant Season 1 never paid it (and never clawed it).
+function grantChimeCushion(st: ReturnType<typeof newPlayer>, world: ReturnType<typeof newWorld>) {
+  const day = dayIndexOf(world.clockMin);
+  const season = seasonOf(world, day);
+  if (st.profile.bankId === "chime" && seasonDayOf(world, day) === 1 && st.chimeCushionSeason !== season) {
+    st.chimeCushionSeason = season;
+    st.balance += 25;
+  }
+}
 
 export const Actions = {
   createRoom: defineAction({
@@ -128,6 +149,9 @@ export const Actions = {
     }),
     response: z.object({ code: z.string(), playerId: z.number(), token: z.string() }),
     async handler(ctx, args) {
+      // Room creation takes the global queue: code allocation and the
+      // one-redemption lineage claim must not race another creation.
+      return withRoomLock("__create__", async () => {
       const db = ctx.db<typeof schema>();
       let code = roomCode();
       for (let i = 0; i < 8; i++) {
@@ -150,6 +174,7 @@ export const Actions = {
         const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());
         if (await claimLineage(db, key)) st.balance += 1000; // SP first-timer bonus, once per operator identity
       }
+      grantChimeCushion(st, world);
       const tk = newToken();
       const prow = await db.insert(schema.players).values({
         roomId, token: tk, isHost: 1, state: JSON.stringify(st),
@@ -158,8 +183,14 @@ export const Actions = {
       await db.update(schema.rooms).set({ hostPlayerId: pid }).where(eq(schema.rooms.id, roomId));
       world.bailRotation = [pid];
       await db.update(schema.rooms).set({ world: JSON.stringify(world) }).where(eq(schema.rooms.id, roomId));
+      const roomRows = await db.select().from(schema.rooms).where(eq(schema.rooms.id, roomId)).limit(1);
+      const playerRows = await db.select().from(schema.players).where(eq(schema.players.roomId, roomId));
+      if (roomRows[0]) {
+        await saveAll(db, { room: roomRows[0], world, players: playerRows, states: new Map([[pid, st]]) });
+      }
       ctx.invalidateQueries();
       return { code, playerId: pid, token: tk };
+      });
     },
   }),
 
@@ -172,11 +203,12 @@ export const Actions = {
     }),
     response: z.object({ code: z.string(), playerId: z.number(), token: z.string() }),
     async handler(ctx, args) {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const found = await loadRoom(db, args.code);
       if (!found) throw new Error("Room not found — check the code.");
-      const active = found.players.filter((p) => p.removed === 0);
-      if (active.length >= 4) throw new Error("That room is full — 4 operators max per world.");
+      if (found.room.phase === "ended") throw new Error("That season has ended — the Trophy Wall keeps the receipts.");
+      if (found.activeMembershipCount >= 4) throw new Error("That room is full — 4 operators max per world.");
       const st = newPlayer(args.profile as Profile);
       if (args.importCode?.trim()) {
         const sp = decodeSpSave(args.importCode.trim());
@@ -188,11 +220,12 @@ export const Actions = {
         const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());
         if (await claimLineage(db, key)) st.balance += 1000; // SP first-timer bonus, once per operator identity
       }
-      const world = parseWorld(found.room);
+      const world = found.world;
       const day = dayIndexOf(world.clockMin);
       // A joiner's first judged day is their first FULL day: the partial
       // join day is never quota-judged (lastDayProcessed starts past it).
       st.lastDayProcessed = day + 1;
+      grantChimeCushion(st, world);
       const tk = newToken();
       const prow = await db.insert(schema.players).values({
         roomId: found.room.id, token: tk, isHost: 0, state: JSON.stringify(st),
@@ -205,16 +238,29 @@ export const Actions = {
       const roomRow = { ...found.room, world: JSON.stringify(world) };
       await postEvent(db, roomRow, world, "system", `📞 ${st.profile.name} just clocked in — a new operator joins the floor.`, {}, pid);
       await postMessage(db, roomRow, "group", "Salvatore 'Sal' Romano", `Fresh meat: ${st.profile.name}. Show them the ropes or show them the door, I don't care which.`);
+      found.room.eventSeq = roomRow.eventSeq;
+      const newRows = await db.select().from(schema.players).where(eq(schema.players.id, pid)).limit(1);
+      if (newRows[0]) {
+        const states = new Map(found.states);
+        states.set(pid, st);
+        await saveAll(db, {
+          room: found.room, world, players: [...found.players, newRows[0]], states,
+          knownPlayerIds: new Set([...found.knownPlayerIds, pid]),
+          activeMembershipIds: new Set([...found.activeMembershipIds, pid]),
+        });
+      }
       ctx.invalidateQueries();
       return { code: found.room.code, playerId: pid, token: tk };
+      });
     },
   }),
 
   getState: defineAction({
     description: "Returns the full room snapshot for one player: shared world, own operator state, the news wire, chat, and a while-you-were-gone catch-up.",
-    request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
+    request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80), haveMetaVersion: z.string().max(40).optional() }),
     response: z.object({ snap: z.any() }),
     async handler(ctx, args) {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found — rejoin the room.");
@@ -228,11 +274,15 @@ export const Actions = {
       const awayEvents = awayMs > 10 * 60 * 1000
         ? await db.select().from(schema.events).where(and(eq(schema.events.roomId, L.room.id), gt(schema.events.seq, L.me.lastSeenSeq))).orderBy(asc(schema.events.seq)).limit(40)
         : [];
-      const news = await db.select().from(schema.events).where(eq(schema.events.roomId, L.room.id)).orderBy(desc(schema.events.seq)).limit(60);
-      const msgs = await db.select().from(schema.messages).where(eq(schema.messages.roomId, L.room.id)).orderBy(desc(schema.messages.seq)).limit(200);
-      await db.update(schema.players).set({ lastSeenSeq: L.room.eventSeq, lastSeenAt: new Date() }).where(eq(schema.players.id, L.me.id));
-      await saveAll(db, L);
-      const playersPub = L.players.filter((p) => p.removed === 0).map((p) => {
+      const news = await db.select().from(schema.events).where(eq(schema.events.roomId, L.room.id)).orderBy(desc(schema.events.seq), desc(schema.events.id)).limit(60);
+      const msgs = await db.select().from(schema.messages).where(eq(schema.messages.roomId, L.room.id)).orderBy(desc(schema.messages.seq), desc(schema.messages.id)).limit(200);
+      L.me.lastSeenSeq = L.room.eventSeq;
+      L.me.lastSeenAt = new Date();
+      await db.update(schema.players).set({ lastSeenSeq: L.me.lastSeenSeq, lastSeenAt: L.me.lastSeenAt }).where(eq(schema.players.id, L.me.id));
+      // No second saveAll: the tick was already persisted above and the
+      // snapshot build mutates nothing else. The old second save re-ran
+      // full document validation + a batch write on every poll.
+      const playersPub = L.players.filter((p) => p.removed === 0 && L.states.has(p.id)).map((p) => {
         const s = L.states.get(p.id)!;
         return {
           id: p.id, name: s.profile.name, isHost: p.isHost === 1, status: s.status, tier: s.tier,
@@ -248,7 +298,7 @@ export const Actions = {
       for (const c of COWORKERS) myThreads.add(`npc:${L.me.id}:${c.id}`);
       const chat = msgs.filter((m) => myThreads.has(m.thread)).reverse().map((m) => ({
         id: m.id, seq: m.seq, thread: m.thread, senderId: m.senderId, senderName: m.senderName, body: m.body,
-        reactions: JSON.parse(m.reactions) as Record<string, string[]>,
+        reactions: safeJsonRecord(m.reactions) as Record<string, string[]>,
       }));
       const snap = {
         room: { code: L.room.code, phase: L.room.phase, pace: L.room.pace, seasonLength: L.room.seasonLength, hostId: L.room.hostPlayerId },
@@ -292,10 +342,11 @@ export const Actions = {
           })(),
         },
         players: playersPub,
-        news: news.reverse().map((e) => ({ id: e.id, seq: e.seq, kind: e.kind, actorId: e.actorId, text: e.text, label: e.gameLabel, data: JSON.parse(e.data) as Record<string, unknown> })),
+        news: news.reverse().map((e) => ({ id: e.id, seq: e.seq, kind: e.kind, actorId: e.actorId, text: e.text, label: e.gameLabel, data: safeJsonRecord(e.data) })),
         catchup: awayEvents.map((e) => ({ seq: e.seq, text: e.text, label: e.gameLabel })),
         chat,
-        meta: {
+        metaVersion: META_VERSION,
+        meta: args.haveMetaVersion === META_VERSION ? null : {
           banks: BANKS, hometowns: HOMETOWNS, blocs: BLOCS, coworkers: COWORKERS, jurisdictions: JURISDICTIONS, lifestyle: LIFESTYLE,
           corps: CORPS.map((c) => ({ id: c.id, name: c.name, stockSym: c.stockSym, stages: c.stages, basePay: c.basePay })),
           personas: Object.values(PERSONA_MAP).map((p) => ({ key: p.key, label: p.label, name: p.name, vertical: p.vertical, hint: p.hint, payout: p.payout, sting: !!p.sting, rare: !!p.rare })),
@@ -303,6 +354,16 @@ export const Actions = {
         },
       };
       return { snap };
+      });
+    },
+  }),
+
+  getCounts: defineAction({
+    description: "Returns the game's static content counts (personas and dialogue lines) for the lobby footer.",
+    request: z.object({}),
+    response: z.object({ personas: z.number(), lines: z.number() }),
+    async handler() {
+      return { personas: PERSONA_COUNT, lines: DIALOGUE_LINES };
     },
   }),
 
@@ -311,6 +372,7 @@ export const Actions = {
     request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
     response: z.object({ code: z.string() }),
     async handler(ctx, args) {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found — rejoin the room.");
@@ -323,6 +385,7 @@ export const Actions = {
       const raw = JSON.stringify(payload);
       const code = "KEVIN1." + btoa(unescape(encodeURIComponent(raw)));
       return { code };
+      });
     },
   }),
 
@@ -373,6 +436,7 @@ export const Actions = {
     request: z.object({ code: z.string().min(4).max(8), token: z.string().min(8).max(80) }),
     response: z.object({ granted: z.boolean(), tutorialDone: z.boolean(), balance: z.number(), burnerStock: z.number() }),
     async handler(ctx, args) {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found — rejoin the room.");
@@ -383,10 +447,11 @@ export const Actions = {
       me.tutorialDone = true;
       me.balance += 250;
       me.burnerStock = (me.burnerStock ?? 0) + 1;
-      await db.update(schema.players).set({ state: JSON.stringify(me) }).where(eq(schema.players.id, L.me.id));
+      await saveAll(db, L);
       await postMessage(db, L.room, `sys:${L.me.id}`, "Salvatore 'Sal' Romano", "Training's done. Starter bundle's on your desk: $250 and a stocked burner — spend it from the Basement when the heat needs somewhere to go. Don't spend it all in one place. Actually do. That's the job.");
       ctx.invalidateQueries();
       return { granted: true, tutorialDone: true, balance: Math.round(me.balance), burnerStock: me.burnerStock };
+      });
     },
   }),
 

@@ -6,15 +6,18 @@ import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { eq } from "drizzle-orm";
 import * as schema from "./schema";
 import {
-CENTER_PIECES, CORP_MAP, CORPS, COWORKER_LINES, COWORKERS, FLAVOR_LINES, JURISDICTIONS, LIFESTYLE, MOM_LINES, MOM_TOPICS, PERSONA_MAP, RECOVER_LINES, RINGTONES, SAL_LINES, SKILL_DEFS, UPGRADE_DEFS, UTIL_APPS, VENDING, WEATHERS, bankById, type Persona,
+BLOCS, CENTER_PIECES, CENTER_STAGE_COSTS, CORP_MAP, CORPS, COWORKER_LINES, COWORKERS, FLAVOR_LINES, JURISDICTIONS, LIFESTYLE, MOM_LINES, MOM_TOPICS, PERSONA_MAP, RECOVER_LINES, RINGTONES, SAL_LINES, SCHEDULED_ONLY, SKILL_DEFS, UPGRADE_DEFS, UTIL_APPS, VENDING, WEATHERS, bankById, type Persona,
 } from "./content";
 import { SP_QUICK } from "./personas_sp";
 import {
 clamp, coworkerName, dayIndexOf, emoOf, feel, genQueue, judgeFor, judgeText, minuteOfDay, money, netWorth, payoutMult, pick, pickFresh, ri, rollScriptOptions,
 seasonOf, scriptBonus, tableGoalFor,
 } from "./engine";
-import { loadAuthed, postEvent, postMessage, runTick, saveAll, type DB, type Loaded } from "./roomio";
+import { loadAuthed, postEvent, postMessage, runTick, saveAll, withRoomLock, type DB, type Loaded } from "./roomio";
+import { safeJsonRecord } from "./heal";
 import type { ActiveCall, ChatMem, PlayerState, WorldState } from "./types";
+import { plaqueId } from "./tick";
+import { isWeekend } from "./engine";
 
 export interface AC {
   db: DB; L: Loaded; me: PlayerState; meId: number; world: WorldState;
@@ -25,16 +28,16 @@ export interface AC {
 }
 
 const JOURNALIST: Persona = {
-  key: "journalist", label: "The Journalist", name: "Dana Reyes", age: 36, vertical: "Journalist",
+  key: "journalist", label: "The Journalist", name: "June Park", age: 36, vertical: "Journalist",
   startTrust: 20, startSusp: 10, winTrust: 999, payout: 0, heatWin: 0, heatReport: 0,
   open: "The Gazette", hint: "She is writing the exposé. Every answer feeds the meter.",
   beats: [
-    { v: "Dana Reyes, the Gazette. I'm writing about the call centers off Route 119. Do you work on Sal's floor?", choices: [
+    { v: "June Park, the Gazette. I'm writing about the call centers off Route 119. Do you work on Sal's floor?", choices: [
       { t: "No comment. And this number's private.", tr: 4, su: 0, r: "Private. Noted. People with nothing to hide usually say that slower." },
       { t: "I just answer phones, lady. Legit work.", tr: 0, su: 10, r: "'Legit work.' Quote of the week. Go on." },
       { t: "Sal's floor? Never heard of it.", tr: -4, su: 14, r: "Never heard of it. From a number my source gave me FROM that floor. Interesting." } ] },
     { v: "My source says the feds are building something called Operation Dead Air. Ring a bell?", choices: [
-      { t: "Sounds like a movie. I gotta go, Ms. Reyes.", tr: 4, su: 0, r: "A movie. Sure. I'll put you down as 'declined to comment' — it prints the same." },
+      { t: "Sounds like a movie. I gotta go, Ms. Park.", tr: 4, su: 0, r: "A movie. Sure. I'll put you down as 'declined to comment' — it prints the same." },
       { t: "The feds can build whatever they want. We sell phone plans.", tr: -2, su: 12, r: "'We.' There it is. Thank you, Kevin." },
       { t: "Off the record? The floor's scared. That's all I'll say.", tr: 2, su: 8, r: "Off the record honored. Scared of what, though — that's my next question forever." } ] } ],
 };
@@ -42,7 +45,26 @@ const JOURNALIST: Persona = {
 // Grand Pass loophole fix: raw money inputs must be positive BEFORE any
 // clamping — clamp() alone silently floored negatives up to the minimum
 // spend, so a -500 laundry run quietly became a $50 run.
-function posAmt(v: unknown): number { const n = Number(v ?? 0); if (!isFinite(n) || n <= 0) throw new Error("Enter a positive amount."); return n; }
+// Exact money: the amount the player typed is the amount that moves, or the
+// verb refuses. Silent clamping charged a different amount than entered
+// ($1 offshore became a $10 move). Whole dollars only — the game's money is.
+function exactAmt(v: unknown, min: number, max: number, what = "Amount"): number {
+  const n = typeof v === "number" ? v : NaN;
+  if (!isFinite(n) || !Number.isInteger(n)) throw new Error(`${what} must be a whole-dollar amount.`);
+  if (n < min) throw new Error(`${what} must be at least ${money(min)}.`);
+  if (n > max) throw new Error(`${what} must be at most ${money(max)}.`);
+  return n;
+}
+function exactInt(v: unknown, min: number, max: number, what: string): number {
+  const n = typeof v === "number" ? v : NaN;
+  if (!isFinite(n) || !Number.isInteger(n) || n < min || n > max) throw new Error(`${what} must be a whole number from ${min} to ${max}.`);
+  return n;
+}
+function exactQty(v: unknown, min: number, max: number, what = "Quantity"): number {
+  const n = typeof v === "number" ? v : NaN;
+  if (!isFinite(n) || n < min || n > max) throw new Error(`${what} must be between ${min} and ${max}.`);
+  return n;
+}
 
 // Stage-direction guard: persona lines are SPOKEN bubbles. A parenthetical
 // character-note ("(a parrot that only swears in Polish)") is a stage
@@ -59,12 +81,11 @@ export function spoken(line: string): string {
 }
 
 // ---------- verbs: SP depth systems (store, life, contracts, basement depth) ----------
-const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<string>> = {
+export const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<string>> = {
   // SP one-tap laundry chain: bank → KVN → offshore, every hop priced and watched
   async laundryChain(ac, a) {
     const me = ac.me;
-    const amount = clamp(Math.round(posAmt(a.amount)), 50, 10_000_000);
-    if (!isFinite(amount) || amount <= 0) throw new Error("Enter an amount above $0.");
+    const amount = exactAmt(a.amount, 50, 10_000_000);
     if (me.balance < amount) throw new Error("Insufficient bank funds.");
     const kvn = ac.world.market["KVN"]; if (!kvn) throw new Error("KVN market is down.");
     const jur = JURISDICTIONS["caymans"]!;
@@ -72,11 +93,12 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     const afterSell = afterBuy * 0.995;          // hop 2: back out of KVN
     const landed = Math.round(afterSell * (1 - jur.fee)); // hop 3: Caymans fee
     me.balance -= amount;
-    me.offshore.caymans += landed;
+    // Caymans paper lands next morning, like the jurisdiction card says.
+    me.pendingOffshore.push({ jur: "caymans", amount: landed, landDay: ac.day + 1 });
     if (me.movedDay !== ac.day) { me.movedDay = ac.day; me.movedToday = 0; }
     me.movedToday += amount;
     bumpFed(ac, me, amount / 1500 + (me.movedToday > 5000 ? 4 : 0), 0.5); // three hops, three paper trails
-    return `Full chain run: ${money(amount)} → KVN → Caymans. ${money(landed)} landed offshore. Fees took ${money(amount - landed)} across three hops, and each hop left a record somewhere.`;
+    return `Full chain run: ${money(amount)} → KVN → Caymans. ${money(landed)} lands offshore tomorrow morning. Fees took ${money(amount - landed)} across three hops, and each hop left a record somewhere.`;
   },
 
   async sellLifestyle(ac, a) {
@@ -90,7 +112,8 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
   },
 
   async setNote(ac, a) {
-    const key = String(a.personaKey ?? ""); if (!key) throw new Error("Pick a contact.");
+    const key = String(a.personaKey ?? "");
+    if (!PERSONA_MAP[key]) throw new Error("Pick a contact.");
     ac.me.notes[key] = String(a.text ?? "").slice(0, 140);
     return "Note pinned to the contact card.";
   },
@@ -108,7 +131,7 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     if (kind === "gordy") {
       const sting = Math.random() < 0.25;
       const key = sting ? "sting" : pick(["whale", "taxmark", "romantic", "cryptobro", "exec", "realtor"]);
-      me.queue.unshift({ id: `q${Date.now()}g`, personaKey: key, name: PERSONA_MAP[key]?.name ?? "Unknown", kind: "Premium Lead", premium: true, hint: sting ? "Gordy's tip. It smells… laminated." : "Gordy's tip: a premium lead, free. Gordy never explains Gordy." });
+      me.queue.unshift({ id: `q${Date.now()}g`, personaKey: key, name: PERSONA_MAP[key]?.name ?? "Unknown", kind: "Premium Lead", premium: true, expiresDay: ac.day + 3, hint: sting ? "Gordy's tip. It smells… laminated." : "Gordy's tip: a premium lead, free. Gordy never explains Gordy." });
       return sting ? "Gordy slid you a 'premium' lead. Something about it smells like a training exercise." : "Gordy's tip is in your queue — a premium lead, no charge. Gordy never explains Gordy.";
     }
     throw new Error("Unknown lifeline.");
@@ -121,6 +144,7 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     if (ac.me.contractActive) throw new Error("Finish your current commission first.");
     ac.world.contracts = ac.world.contracts.filter((x) => x.id !== id);
     ac.me.contractActive = { desc: c.desc, kind: c.kind, n: c.n, progress: 0, reward: c.reward, client: c.client };
+    ac.me.stance["contractReports"] = ac.me.stats.reports;
     return `Commission accepted: ${c.desc} — ${money(c.reward)} on completion. The Basement pays on proof, not effort.`;
   },
 
@@ -129,11 +153,11 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     if (!item) throw new Error("The machine doesn't stock that.");
     if (ac.me.balance < item.price) throw new Error("The machine keeps your dollar's dignity: insufficient funds.");
     ac.me.balance -= item.price;
-    ac.me.stress = clamp(ac.me.stress - 2, 0, 100);
+    ac.me.stress = clamp(ac.me.stress + item.stress, 0, 100);
     if (item.id === "yogurt") {
       ac.me.yogurt++;
       if (ac.me.yogurt === 3) {
-        ac.me.stress = clamp(ac.me.stress - 10, 0, 100);
+        ac.me.stress = clamp(ac.me.stress - 16, 0, 100); // third yogurt: +2 gag, −16 prophecy, net −14
         await ac.msg("group", "Denise Okafor", "SOMEBODY finally ate the yogurt. The break room is at peace. The prophecy is fulfilled.", null);
         return "You ate the third expired yogurt. It was… fine? The break room treats you differently now. Stress way down.";
       }
@@ -148,9 +172,10 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     if (!f) throw new Error("That favor's already been collected or forgotten.");
     ac.world.favors = ac.world.favors.filter((x) => x.id !== id);
     const me = ac.me;
-    if (f.reward.includes("heat")) me.heat = clamp(me.heat - 4, 0, 100);
-    if (f.reward.includes("cred")) me.cred = clamp(me.cred + 3, 0, 100);
-    if (f.reward.includes("stance")) me.stance[`cw:${f.fromId}`] = (me.stance[`cw:${f.fromId}`] ?? 0) + 6;
+    // The board prints the reward; the engine pays the printed reward.
+    if (f.heat) me.heat = clamp(me.heat + f.heat, 0, 100);
+    if (f.cred) me.cred = clamp(me.cred + f.cred, 0, 100);
+    if (f.stance) me.stance[`cw:${f.fromId}`] = (me.stance[`cw:${f.fromId}`] ?? 0) + f.stance;
     return `Favor done for ${coworkerName(f.fromId)}: "${f.text}" — ${f.reward}. The floor keeps receipts of kindness too.`;
   },
 
@@ -202,11 +227,13 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     const names = ["Ray Delgado", "Tanya Brooks", "Chris Pruitt", "Mel Sandoval", "Jordan Avery", "Sam Whitaker", "Priya Nair", "Leo Fischer"];
     const traits = ["Ex-insurance adjuster. Calm like a held breath.", "Worked a psychic hotline for six years. Reads people like weather.", "Former collections. Zero conscience, perfect diction.", "Night-shift voice. Could sell sleep to the awake.", "Asks about the break policy three times. Too many times?"];
     me.openHouse = { name: pick(names), trait: pick(traits), plant: Math.random() < 0.15, wage: ri(90, 160) };
+    me.stance["openHouseDay"] = ac.day;
     return `${me.openHouse.name} is in the lobby: "${me.openHouse.trait}" Asking ${money(me.openHouse.wage)}/day. Something about one in seven of these is… off. Hire or dismiss from the Floor.`;
   },
 
   async hireCandidate(ac) {
     const me = ac.me; const cand = me.openHouse; if (!cand) throw new Error("No candidate waiting.");
+    if (me.crew.some((c) => c.coworkerId === cand.name)) throw new Error(`${cand.name} already works for you.`);
     me.openHouse = null;
     me.crew.push({ coworkerId: cand.name, loyalty: cand.plant ? 30 : 55, wage: cand.wage });
     if (cand.plant) {
@@ -260,6 +287,8 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     const me = ac.me;
     if (me.lawyerTier < 2) throw new Error("Evidence challenges need a top-tier lawyer (tier 2).");
     if (me.evidence.length === 0) throw new Error("No evidence on file to challenge.");
+    if (me.stance["evidenceChallengeDay"] === ac.day) throw new Error("One evidence motion a day — the judge's patience is also a docket.");
+    me.stance["evidenceChallengeDay"] = ac.day;
     const removed = me.evidence.shift()!;
     bumpFed(ac, me, -5, 0);
     return `Motion granted: "${removed}" is suppressed — fruit of a warrant that said 'phones' and meant 'everything.' The file is thinner.`;
@@ -278,7 +307,7 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     const cur = ac.me.skills[def.id] ?? 0;
     if (cur >= 5) throw new Error(`${def.name} is maxed at 5.`);
     const cost = cur + 1;
-    if (ac.me.skillPoints < cost) throw new Error(`${def.name} level ${cur + 1} costs ${cost} skill point(s) — you have ${ac.me.skillPoints}. Win calls to earn them.`);
+    if (ac.me.skillPoints < cost) throw new Error(`${def.name} level ${cur + 1} costs ${cost} skill point${cost === 1 ? "" : "s"} — you have ${ac.me.skillPoints}. Win calls to earn them.`);
     ac.me.skillPoints -= cost; ac.me.skills[def.id] = cur + 1;
     return `${def.name} is now level ${cur + 1}. ${def.desc}`;
   },
@@ -361,7 +390,7 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     me.balance -= 150;
     const whaleOk = me.tier >= 4 && Math.random() < 0.3;
     const key = whaleOk ? "whale" : pick(["taxmark", "romantic", "cryptobro", "exec", "realtor", "nurse"]);
-    me.queue.unshift({ id: `q${Date.now()}p`, personaKey: key, name: PERSONA_MAP[key]?.name ?? "Unknown", kind: "Premium Lead", premium: true, hint: "Basement-grade lead. The payout ceiling is real; so is the company it keeps." });
+    me.queue.unshift({ id: `q${Date.now()}p`, personaKey: key, name: PERSONA_MAP[key]?.name ?? "Unknown", kind: "Premium Lead", premium: true, expiresDay: ac.day + 3, hint: "Basement-grade lead. The payout ceiling is real; so is the company it keeps." });
     return "Premium lead in your queue — high ceiling, no promises.";
   },
 
@@ -379,6 +408,7 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
     const nw = netWorth(ac.world, me);
     if (nw < 1_000_000_000) throw new Error(`The ending is a billionaire's door. You're at ${money(nw)}.`);
     const kind = String(a.kind ?? "");
+    if (me.endedKind === "retire" || me.endedKind === "legit") throw new Error("That ending is already written — the plaque wall doesn't take duplicates.");
     if (kind === "keep") { me.stance["endingKeep"] = 1; return "You keep going. They never stop watching a billionaire — but then, you never stopped either."; }
     if (kind !== "retire" && kind !== "legit") throw new Error("Choose: retire, legit, or keep.");
     me.endedKind = kind;
@@ -400,9 +430,10 @@ const spVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<st
 
   async disappear(ac) {
     const me = ac.me;
+    if (me.endedKind === "disappeared") throw new Error("You're already gone. The island doesn't take a second resignation.");
     const off = me.offshore.caymans + me.offshore.panama + me.offshore.dubai + (me.offshore.okafor ?? 0);
     if (off < 50_000) throw new Error(`Disappearing takes $50,000 offshore. You have ${money(off)} out there.`);
-    me.status = "fugitive"; me.hostedBy = -1; me.endedKind = "disappeared";
+    me.status = "fugitive"; me.hostedBy = -1; me.endedKind = "disappeared"; me.queue = []; me.activeCall = null;
     await ac.ev("news", `🏝 DISAPPEARED — ${me.profile.name} is gone: apartment empty, center dark, one-way ticket energy. The task force has a photograph and a direction. The island has the rest.`, {}, ac.meId);
     return "You're on the island. The money's offshore, the name's new, the drinks have umbrellas. The file stays open forever — files don't swim.";
   },
@@ -469,7 +500,11 @@ export async function doCapture(ac: AC, targetId: number, cause: string) {
   const name = t.profile.name;
   const judge = judgeFor(t);
   t.captures++;
-  const seized = Math.round(t.balance * (t.fixerAccess ? 0.6 : 0.85));
+  t.seasonCaptures = (t.seasonCaptures ?? 0) + 1;
+  t.pleaOffer = 0; t.pleaRounds = 0; delete t.stance["pleaNamed"]; // a fresh sentence gets a fresh plea table
+  // Seizure takes a share of reachable funds; a negative balance is debt,
+  // not a negative seizure that pays the captured operator.
+  const seized = Math.round(Math.max(0, t.balance) * (t.fixerAccess ? 0.6 : 0.85));
   t.balance -= seized;
   const seizedItems = t.lifestyle.map((id) => LIFESTYLE.find((l) => l.id === id)?.name ?? id);
   t.lifestyle = [];
@@ -501,7 +536,7 @@ export async function doCapture(ac: AC, targetId: number, cause: string) {
   const season = seasonOf(ac.world, ac.day);
   if (w.firstCaptureSeason !== season) {
     w.firstCaptureSeason = season;
-    w.plaques.push({ id: Date.now() + ri(1, 999), title: "First Caught", holder: name, detail: `First operator taken in Season ${season}`, season });
+    w.plaques.push({ id: plaqueId(w), title: "First Caught", holder: name, detail: `First operator taken in Season ${season}`, season });
   }
   for (const bet of w.bets) {
     if (bet.kind === "firstCapture" && !bet.settled) {
@@ -510,10 +545,16 @@ export async function doCapture(ac: AC, targetId: number, cause: string) {
       const potAmt = bet.stake * (bet.entries.length + 1);
       if (winners.length > 0) {
         const share = Math.floor(potAmt / winners.length);
-        for (const win of winners) { const wp = ac.other(win.playerId); if (wp) wp.balance += share; }
+        let remainder = potAmt - share * winners.length;
+        for (const win of winners) { const wp = ac.other(win.playerId); if (wp) wp.balance += share + (remainder-- > 0 ? 1 : 0); }
         bet.winnerName = winners.map((x) => x.name).join(", ");
-      } else bet.winnerName = "the house";
-      await ac.ev("system", `🎲 BET SETTLED — 'first capture' pool paid out${bet.winnerName !== "the house" ? ` to ${bet.winnerName}` : " to nobody — the house keeps it"}.`, {});
+      } else {
+        // Nobody picked them: stakes go back, they do not vanish to "the house".
+        const creator = ac.other(bet.creatorId); if (creator) creator.balance += bet.stake;
+        for (const e of bet.entries) { const holder = ac.other(e.playerId); if (holder) holder.balance += bet.stake; }
+        bet.winnerName = "refunded — nobody picked them";
+      }
+      await ac.ev("system", `🎲 BET SETTLED — 'first capture' pool ${bet.winnerName.startsWith("refunded") ? "refunded: nobody picked the first one taken" : `paid out to ${bet.winnerName}`}.`, {});
     }
   }
   // bail rotation notice (#51)
@@ -546,11 +587,11 @@ async function progressHooks(ac: AC, call: ActiveCall, persona: Persona, pay: nu
   const ch = w.challenge;
   if (ch && ch.day === ac.day && me.challengeDoneDay !== ac.day) {
     let bump = 0;
-    if (ch.kind === "cleanCloses" && me.todayReports === 0) bump = 1;
+    if (ch.kind === "cleanCloses" && ac.L.players.every((p) => (ac.other(p.id)?.todayReports ?? 0) === 0)) bump = 1; // "on the floor" means the floor
     if (ch.kind === "earned") bump = pay;
     if (ch.kind === "taxClose" && persona.vertical === "Tax") bump = 1;
     if (ch.kind === "freeWin" && call.usedFreeTextFinal) bump = 1;
-    if (ch.kind === "coolCalls" && (call.maxSusp ?? 0) < 50) bump = 1;
+    // coolCalls is scored on EVERY call in resolveCall, not only closes.
     if (bump > 0) {
       me.challengeProgress += bump;
       if (me.challengeProgress >= ch.target) {
@@ -562,7 +603,7 @@ async function progressHooks(ac: AC, call: ActiveCall, persona: Persona, pay: nu
   const ct = me.contractActive;
   if (ct) {
     let bump = 0;
-    if (ct.kind === "taxClean" && persona.vertical === "Tax" && me.todayReports === 0) bump = 1;
+    if (ct.kind === "taxClean" && persona.vertical === "Tax" && me.stats.reports === (me.stance["contractReports"] ?? me.stats.reports)) bump = 1; // NO reports for the whole commission, not just today
     if (ct.kind === "cryptoClose" && persona.vertical === "Crypto") bump = 1;
     if (ct.kind === "quietClose" && (call.maxSusp ?? 100) <= 40) bump = 1;
     if (ct.kind === "anyClose") bump = 1;
@@ -585,6 +626,19 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
   ac.world.clockMin += Math.max(8, 18 - 3 * (me.upgrades.battery ?? 0)); // a call costs ~18 minutes, less with a better battery
   const pool = w.pool[call.personaKey];
   if (pool) { pool.busyBy = null; pool.cooldownUntil = w.clockMin + 60 * 6; pool.workedCount++; }
+  // "Suspicion under 50 on every call today (3+ calls)": every scored call
+  // counts, a hot call resets the streak, losses count the same as closes.
+  const chCool = w.challenge;
+  if (chCool && chCool.kind === "coolCalls" && chCool.day === ac.day && me.challengeDoneDay !== ac.day && call.personaKey !== "journalist" && call.personaKey !== "voss") {
+    if ((call.maxSusp ?? 0) >= 50) me.challengeProgress = 0;
+    else {
+      me.challengeProgress++;
+      if (me.challengeProgress >= chCool.target) {
+        me.challengeDoneDay = ac.day; me.balance += chCool.reward;
+        await ac.msg(`sys:${ac.meId}`, "Salvatore 'Sal' Romano", `Daily challenge closed: "${chCool.desc}" — ${money(chCool.reward)} bonus, from me, which means it cost me personally. You're welcome.`);
+      }
+    }
+  }
   if (call.personaKey === "journalist") {
     if (outcome === "win") { /* journalist never "wins" */ }
     me.journalistTalked++;
@@ -594,7 +648,7 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
   if (outcome === "win") {
     let pay = persona.payout * payoutMult(me.tier);
     const script = scriptBonus(w);
-    if (script && script.vertical && script.vertical === persona.vertical) pay *= 1.1;
+    if (script && script.vertical && script.vertical === persona.vertical && script.bonus.includes("payouts")) pay *= 1.1; // Velvet is trust-only, as printed
     if (call.handoffBonus) pay *= 1.1;
     // BIGOT TAX (Phase 2): closing a bigot anyway pays +25%, and it scars them
     let bigotNote = "";
@@ -604,10 +658,10 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
       feel(w, call.personaKey, "embarrassment", 75, ac.day, "closed by the very voice he ranted about", true);
       const season = seasonOf(ac.world, ac.day);
       if (!w.plaques.some((pl) => pl.title === "Closed the Bigot" && pl.holder === me.profile.name && pl.season === season)) {
-        w.plaques.push({ id: Date.now() + ri(1, 999), title: "Closed the Bigot", holder: me.profile.name, detail: `Closed ${persona.name} for ${money(Math.round(pay))} — bigot tax included`, season });
+        w.plaques.push({ id: plaqueId(w), title: "Closed the Bigot", holder: me.profile.name, detail: `Closed ${persona.name} for ${money(Math.round(pay))} — bigot tax included`, season });
       }
     }
-    if (call.corpId) pay = (CORP_MAP[call.corpId]?.basePay ?? pay) * (1 + (call.corpStage ?? 0) * 0.35);
+    if (call.corpId) pay = (CORP_MAP[call.corpId]?.basePay ?? pay) * (1 + (call.corpStage ?? 0) * 0.35) * payoutMult(me.tier); // quota law: payout +15%/tier applies to corporate closes too
     // SP payout stack: bank cashback, Tech Talk, Processor, Cash App flat
     const bank = bankById(me.profile.bankId);
     if (bank.pay) pay *= 1 + bank.pay;
@@ -617,14 +671,20 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
     if (call.duoWith) {
       const split = call.duoSplit ?? 30;
       const partner = ac.other(call.duoWith);
-      if (partner) { const theirs = Math.round(pay * split / 100); partner.balance += theirs; partner.todayEarned += theirs; myShare = pay - theirs; }
+      if (partner) {
+        const theirs = Math.round(pay * split / 100);
+        partner.balance += theirs; partner.todayEarned += theirs;
+        partner.seasonEarned += theirs; partner.stats.earned += theirs;
+        partner.stats.biggestBag = Math.max(partner.stats.biggestBag, theirs);
+        myShare = pay - theirs;
+      }
     }
     me.balance += myShare; me.todayEarned += myShare; me.seasonEarned += myShare;
     me.stats.earned += myShare; me.stats.callsWon++;
     me.skillPoints++;
     if (me.utils.includes("recorder")) me.cred = clamp(me.cred + 2, 0, 100);
     me.stats.biggestBag = Math.max(me.stats.biggestBag, myShare);
-    if (w.tableGoal) w.tableGoal.progress += myShare;
+    if (w.tableGoal) w.tableGoal.progress += pay; // the table earned the whole close, split or not
     me.heat = clamp(me.heat + Math.max(0, persona.heatWin * 0.4 - 2 * (me.skills.nerve ?? 0)), 0, 100);
     bumpFed(ac, me, persona.sting ? 26 : 3.5, persona.sting ? 7 : 1.2);
     me.stress = clamp(me.stress + 4, 0, 100);
@@ -659,7 +719,7 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
         await ac.ev("news", `🏆 POT TAKEN — ${me.profile.name} closed the season's first corporate op and swept the ${money(w.pot.total)} pot.`, {}, ac.meId);
       }
     } else {
-      await ac.ev("news", `📞 ${persona.label} down — ${persona.name} lost ${money(myShare)} to a smooth voice from ${me.profile.hometown}. The wire thanks ${me.profile.name}.`, {}, ac.meId);
+      await ac.ev("news", `📞 ${persona.label} down — ${call.name} lost ${money(pay)} to a smooth voice from ${me.profile.hometown}. The wire thanks ${me.profile.name}.`, {}, ac.meId);
     }
     if (persona.key === "silas") {
       await ac.msg(`sys:${ac.meId}`, "Unknown Number", "Silas: 'You actually did it. Now I know exactly how you sound when you lie. Sleep well, Kevin.'");
@@ -709,59 +769,70 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
 
 // SP scripted fx: the Silas arc, Margaret's callback, sting tells, Voss.
 // Returns a note when the fx ends the call; null to keep talking.
+// Scripted endings close the call through the same bookkeeping as a normal
+// resolution: pool freed, cooldown set, worked count and todayCalls moved.
+// (They used to just null activeCall and let the heal layer mask the leak.)
+function endScriptedCall(ac: AC, call: ActiveCall, minutes: number) {
+  ac.me.activeCall = null;
+  ac.me.todayCalls++;
+  ac.world.clockMin += minutes;
+  const pool = ac.world.pool[call.personaKey];
+  if (pool) { pool.busyBy = null; pool.cooldownUntil = ac.world.clockMin + 60 * 6; pool.workedCount++; }
+}
+
 async function handleFx(ac: AC, call: ActiveCall, fx: string): Promise<string | null> {
   const me = ac.me;
   switch (fx) {
     case "refund": {
       const amt = Math.min(300, me.balance);
       me.balance -= amt; me.margaret = "refunded"; me.cred = clamp(me.cred + 8, 0, 100);
-      me.activeCall = null; ac.world.clockMin += 12;
+      endScriptedCall(ac, call, 12);
       await ac.msg(`mom:${ac.meId}`, "Mom", "Margaret's boy called the house — said his mama got her money back and won't stop talking about 'the honest one.' Baby. Whatever you're doing out there… that was a good thing you did.");
       return `You gave Margaret her ${money(amt)} back. It is the one clean line in your ledger, and the floor will never understand it.`;
     }
     case "double": {
-      me.balance += 300; me.todayEarned += 300; me.margaret = "doubled"; me.danDue = ac.day + 1;
+      me.balance += 300; me.todayEarned += 300; me.seasonEarned += 300; me.stats.earned += 300; if (ac.world.tableGoal) ac.world.tableGoal.progress += 300; me.margaret = "doubled"; me.danDue = ac.day + 1;
       me.heat = clamp(me.heat + 6, 0, 100);
-      me.activeCall = null; ac.world.clockMin += 12;
+      endScriptedCall(ac, call, 12);
       return "You took another $300 from Margaret Ellis. Her son Dan keeps his promises, usually. He'll call tomorrow.";
     }
     case "hangup": {
       me.margaret = me.margaret || "hungup";
-      me.activeCall = null; ac.world.clockMin += 12;
+      endScriptedCall(ac, call, 12);
       return "You hung up on Margaret. She called the office twice more. Nobody told her anything.";
     }
     case "silasCaught": {
       me.silasState = "caught"; me.cred = clamp(me.cred + 6, 0, 100);
       feel(ac.world, "silas", "pride", 70, ac.day, "delighted — somebody finally saw the strings");
-      me.activeCall = null; ac.world.clockMin += 10;
+      endScriptedCall(ac, call, 10);
       await ac.msg(`sys:${ac.meId}`, "Silas Crowe", "You saw the stage AND the strings. Nobody sees the strings. We'll talk again, Kevin — Day 6, my treat. 🃏");
       return "You called out the reverse-scammer mid-dance. Silas Crowe is… delighted. That's worse, somehow.";
     }
     case "silasSteal": {
-      const stolen = Math.min(me.balance, 350 + (call.traps ?? 0) * 125);
+      const stolen = Math.min(Math.max(0, me.balance), 350 + (call.traps ?? 0) * 125);
       feel(ac.world, "silas", "joy", 65, ac.day, "collected tuition from another operator");
       me.balance -= stolen; me.silasStolen = stolen; me.silasState = "robbed";
-      me.activeCall = null; ac.world.clockMin += 10;
+      endScriptedCall(ac, call, 10);
       await ac.msg(`sys:${ac.meId}`, "Silas Crowe", `Check your account, friend. Consider it tuition. You know where to find me when you want it back — Day 6. 🃏`);
       return `Silas took ${money(stolen)} out of YOUR account while you were reading him a code. The reverse-scammer collects another one.`;
     }
     case "silasReclaim": {
       const back = me.silasStolen + 600;
       me.balance += back; me.silasState = "reclaimed"; me.stance["silas2done"] = 1;
-      me.activeCall = null; ac.world.clockMin += 10;
+      endScriptedCall(ac, call, 10);
       return `You took it ALL back — your ${money(me.silasStolen)} plus ${money(600)} of Silas's own stack. Somewhere, a fellow professional is applauding slowly.`;
     }
     case "silasHalf": {
       const back = Math.floor(me.silasStolen / 2);
       me.balance += back; me.silasState = "half"; me.stance["silas2done"] = 1;
-      me.activeCall = null; ac.world.clockMin += 10;
+      endScriptedCall(ac, call, 10);
       return `You walked away with half — ${money(back)}. Silas keeps the rest and the story. He'll dine out on both.`;
     }
     case "stingSpot": {
       me.cred = clamp(me.cred + 4, 0, 100);
       const persona = personaFor(call.personaKey);
       if (persona && !ac.world.blacklist.some((b) => b.personaKey === call.personaKey)) ac.world.blacklist.push({ personaKey: call.personaKey, label: persona.label, by: me.profile.name });
-      me.activeCall = null; ac.world.clockMin += 8;
+      endScriptedCall(ac, call, 8);
       return "You clocked the sting mid-pitch — the too-smooth answers, the coached pauses — and killed the call clean. The number is on the shared blacklist now.";
     }
     case "stingPitched": {
@@ -779,6 +850,8 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async startCall(ac, a) {
     const me = ac.me;
     if (me.status === "jailed" || me.status === "lifer") throw new Error("You're inside. Spectate mode: News, Markets, Messages only.");
+    if (me.status === "fugitive") throw new Error("You're on the run. The floor's phones are not your phones anymore.");
+    if (isWeekend(ac.day)) throw new Error("The floor is dark on weekends — the queue waits for Monday.");
     if (me.activeCall) throw new Error("You're already on a call.");
     const qid = String(a.queueId ?? "");
     const item = me.queue.find((q) => q.id === qid);
@@ -792,9 +865,16 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
       return lines.join(" ");
     }
     const persona = personaFor(item.personaKey); if (!persona) throw new Error("Dead lead.");
+    if (ac.world.blacklist.some((b) => b.personaKey === item.personaKey)) {
+      me.queue = me.queue.filter((q) => q.id !== qid);
+      throw new Error("That number is on the shared blacklist — the whole floor drops it.");
+    }
     const pool = ac.world.pool[item.personaKey];
     if (pool && pool.busyBy && pool.busyBy !== ac.meId && pool.busyUntil > ac.world.clockMin) {
       throw new Error(`${persona.name} is on the phone with another operator right now. Shared pool — wait for the cooldown.`);
+    }
+    if (pool && pool.cooldownUntil > ac.world.clockMin && !item.inbound) {
+      throw new Error(`${persona.name} was just worked by the floor — the number cools off before anyone dials it again.`);
     }
     if (pool) { pool.busyBy = ac.meId; pool.busyUntil = ac.world.clockMin + 45; }
     me.queue = me.queue.filter((q) => q.id !== qid);
@@ -837,7 +917,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
       personaKey: item.personaKey, name: displayName, kind: item.kind, beat: 0,
       trust: clamp(startTrust, 0, 100), susp: clamp(startSusp + (ac.world.journalist > 40 && item.personaKey !== "journalist" ? 4 : 0), 0, 100),
       log, sting: !!persona.sting,
-      startedMin: ac.world.clockMin, freeUsed: 0, nameOverride: item.nameOverride, maxSusp: startSusp,
+      startedMin: ac.world.clockMin, freeUsed: 0, nameOverride: item.nameOverride, maxSusp: clamp(startSusp, 0, 100),
     };
     if (item.personaKey === "journalist") { call.trust = 20; call.susp = 10; }
     // callback window (SP): inside the window they pick up warm; late is noted
@@ -867,7 +947,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const call = ac.me.activeCall; if (!call) throw new Error("No active call.");
     const persona = personaFor(call.personaKey); if (!persona) throw new Error("Call dropped.");
     const beat = persona.beats[call.beat]; if (!beat) throw new Error("Call dropped.");
-    const idx = Number(a.idx ?? -1);
+    const idx = exactInt(a.idx, 0, beat.choices.length - 1, "Line choice");
     const choice = beat.choices[idx]; if (!choice) throw new Error("Pick a line.");
     let tr = choice.tr, su = choice.su;
     // SP per-line stack: Speech/Voice Module add trust, Charm bleeds suspicion, VoiceMod cuts gains
@@ -899,8 +979,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
         call.bigotRanted = true;
         feel(ac.world, call.personaKey, "anger", 85, ac.day, "ranted at a phone voice and hung up on it");
         ac.me.stats.callsLost++;
-        ac.me.activeCall = null;
-        ac.world.clockMin += 10;
+        endScriptedCall(ac, call, 10);
         await ac.msg("group", pick(["Denise Okafor", "Marcus Webb", "Tommy Nguyen"]), `${call.name} just went FULL HOA-meeting on ${ac.me.profile.name} and hung up. "I can just tell," he says. Tell WHAT, Walter. The man sells warranties. 😂`, null);
         if (Math.random() < 0.15) await ac.ev("news", `📞 LOCAL MAN FURIOUS AT PHONE — a ${ac.world.weather.label.toLowerCase()} afternoon, a warranty call, and one resident who "could just tell." He declined to explain to reporters what he could tell. The Gazette respects the mystery.`, {});
         return `${call.name} hit the limit — the rant, the name-butchering, the dial tone. No report filed: too embarrassed to explain the call to anyone. The floor is crying laughing.`;
@@ -913,11 +992,11 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
       if (call.personaKey === "journalist") {
         ac.world.journalist = clamp(ac.world.journalist + (call.trust > 40 ? 14 : 6), 0, 100);
         if (ac.world.journalist >= 100) { ac.world.journalist = 60; ac.world.fedPressure = clamp(ac.world.fedPressure + 10, 0, 100); await ac.ev("news", `📰 EXPOSÉ PRINTS — the Gazette runs 'THE FLOOR' above the fold. Every persona in town is warier this week, and the task force clips the article for the case board.`, {}); }
-        ac.me.activeCall = null; ac.world.clockMin += 12;
+        endScriptedCall(ac, call, 12); ac.me.journalistTalked++;
         return "She hangs up to write. The exposé meter moved.";
       }
       if (call.personaKey === "voss") {
-        ac.me.activeCall = null; ac.world.clockMin += 12;
+        endScriptedCall(ac, call, 12);
         return "Agent Reyes thanks you for your time and hangs up first. Somewhere, a tape gets a label with your name on it.";
       }
       return resolveCall(ac, call, call.trust >= persona.winTrust ? "win" : "hangup");
@@ -928,11 +1007,16 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async callText(ac, a) {
     const call = ac.me.activeCall; if (!call) throw new Error("No active call.");
     const text = String(a.text ?? "").trim(); if (!text) throw new Error("Type something first.");
+    if (text.length > 400) throw new Error("Keep it under 400 characters — it's a phone call, not a memoir.");
     const persona = personaFor(call.personaKey); if (!persona) throw new Error("Call dropped.");
     const judged = judgeText(call.personaKey, text, call);
     call.freeUsed++;
     if (call.beat >= persona.beats.length - 1) call.usedFreeTextFinal = true;
-    call.trust = clamp(call.trust + judged.tr, 0, 100);
+    // Your own words can warm a call, not replace it: free text buys at
+    // most +12 trust per call total. Suspicion is never capped.
+    const freeGain = Math.max(0, Math.min(judged.tr, 12 - (call.freeTrustGained ?? 0)));
+    call.freeTrustGained = (call.freeTrustGained ?? 0) + freeGain;
+    call.trust = clamp(call.trust + (judged.tr > 0 ? freeGain : judged.tr), 0, 100);
     call.susp = clamp(call.susp + judged.su, 0, 100);
     call.maxSusp = Math.max(call.maxSusp ?? 0, call.susp);
     call.log.push({ who: "You", text }, { who: call.name, text: spoken(judged.reply) });
@@ -955,7 +1039,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const call = ac.me.activeCall; if (!call) throw new Error("No active call.");
     if (call.recoverUsed) throw new Error("You already burned your recover line on this call.");
     if (call.susp < 75) throw new Error("The recover line is for when suspicion crosses 75 — it's a parachute, not a pillow.");
-    const line = RECOVER_LINES[Number(a.idx ?? 0)]; if (!line) throw new Error("Pick a recover line.");
+    const line = RECOVER_LINES[exactInt(a.idx, 0, RECOVER_LINES.length - 1, "Recover line")]; if (!line) throw new Error("Pick a recover line.");
     call.recoverUsed = true;
     call.susp = clamp(call.susp + line.su, 0, 100);
     call.trust = clamp(call.trust + line.tr, 0, 100);
@@ -967,22 +1051,27 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async flavorLine(ac, a) {
     const call = ac.me.activeCall; if (!call) throw new Error("No active call.");
     const line = FLAVOR_LINES.find((f) => f.id === String(a.id ?? "")); if (!line) throw new Error("Unknown flavor line.");
-    if (call.stanceFlavor === line.id) throw new Error("You already worked that angle on this call.");
-    call.stanceFlavor = line.id;
+    const usedFlavor = (call.stanceFlavor ?? "").split(",").filter(Boolean);
+    if (usedFlavor.includes(line.id)) throw new Error("You already worked that angle on this call.");
+    call.stanceFlavor = [...usedFlavor, line.id].join(",");
     let tr = line.tr, su = line.su;
     const wth = WEATHERS.find((x) => x.id === ac.world.weather.id);
     if (line.id === "weather" && wth && wth.id !== "clear") { tr += 2; call.log.push({ who: call.name, text: `${wth.talk} (${wth.label.toLowerCase()} — everybody's talking about it.)` }); }
     call.trust = clamp(call.trust + tr, 0, 100);
     call.susp = clamp(call.susp + su, 0, 100);
     call.log.push({ who: "You", text: `[${line.t}]` }, { who: call.name, text: spoken(line.r) });
+    call.maxSusp = Math.max(call.maxSusp ?? 0, call.susp);
+    if (call.susp >= 100) return resolveCall(ac, call, "report");
     return "Flavor delivered.";
   },
 
   async handoff(ac, a) {
     const call = ac.me.activeCall; if (!call) throw new Error("No active call.");
     const toId = Number(a.toId);
+    if (toId === ac.meId) throw new Error("You can't hand a call to yourself.");
     const partner = ac.other(toId); if (!partner) throw new Error("Partner not found.");
     if (partner.status !== "free" || partner.activeCall) throw new Error("Your partner can't take the call right now.");
+    const pool = ac.world.pool[call.personaKey]; if (pool) pool.busyBy = toId;
     // botched chance: cold partner + suspicious persona
     const botched = Math.random() < (call.susp > 55 ? 0.5 : 0.15);
     partner.activeCall = { ...call, log: [...call.log, { who: "You", text: "Let me get my supervisor — one moment." }, { who: call.name, text: botched ? "A supervisor? Now I'm nervous…" : "A supervisor? Alright, that sounds official." }], handoffBonus: !botched };
@@ -996,7 +1085,9 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async duoInvite(ac, a) {
     const toId = Number(a.toId); const target = ac.other(toId);
     if (!target) throw new Error("Partner not found.");
-    target.duoInvite = { fromId: ac.meId, fromName: ac.me.profile.name, split: clamp(Number(a.split ?? 30), 5, 60) };
+    if (toId === ac.meId) throw new Error("A duo needs two operators.");
+    if (!ac.me.activeCall) throw new Error("Start the call first — a duo invite rides a live call.");
+    target.duoInvite = { fromId: ac.meId, fromName: ac.me.profile.name, split: exactInt(a.split ?? 30, 5, 60, "Duo split"), day: ac.day };
     await ac.msg(`dm:${Math.min(ac.meId, toId)}:${Math.max(ac.meId, toId)}`, ac.me.profile.name, `Duo call invite: ride my next call as supervisor for ${target.duoInvite.split}% of the close. Accept from your Phone screen.`, ac.meId);
     return "Invite sent.";
   },
@@ -1007,6 +1098,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     if (!a.accept) return "Declined.";
     const host = ac.other(inv.fromId);
     if (!host?.activeCall) throw new Error("Their call already ended.");
+    if (inv.day !== undefined && inv.day !== ac.day) throw new Error("That invite was for yesterday's call — it expired with the day.");
     host.activeCall.duoWith = ac.meId; host.activeCall.duoSplit = inv.split;
     host.activeCall.trust = clamp(host.activeCall.trust + 6, 0, 100);
     host.activeCall.log.push({ who: "Supervisor", text: `${me.profile.name} joins as the supervisor. The persona sits up straighter.` });
@@ -1016,6 +1108,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async whisper(ac, a) {
     const me = ac.me;
     if (me.whisperLeft <= 0) throw new Error("No whisper rides left today.");
+    if (Number(a.toId) === ac.meId) throw new Error("You can't whisper in your own ear.");
     const target = ac.other(Number(a.toId));
     if (!target?.activeCall) throw new Error("They're not on a call.");
     if (me.stats.callsWon <= target.stats.callsWon && me.tier <= target.tier) throw new Error("Whisper mentors must out-rank the caller — more closes or a higher tier.");
@@ -1027,9 +1120,12 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async lookout(ac, a) {
+    if (Number(a.toId) === ac.meId) throw new Error("Lookout is for somebody else's call.");
     const target = ac.other(Number(a.toId));
     if (!target?.activeCall) throw new Error("They're not on a call.");
     if (ac.me.activeCall) throw new Error("You can't run lookout mid-call.");
+    if (target.activeCall.lookoutBy) throw new Error("Somebody's already on lookout for that call.");
+    if (ac.me.queue.length === 0) throw new Error("Lookout costs your next queue slot — your queue is empty.");
     target.activeCall.lookoutBy = ac.me.profile.name;
     ac.me.queue = ac.me.queue.slice(1); // costs your next call slot
     await ac.msg(`dm:${Math.min(ac.meId, Number(a.toId))}:${Math.max(ac.meId, Number(a.toId))}`, ac.me.profile.name, "On lookout for your call. Next line lands softer.", ac.meId);
@@ -1040,8 +1136,9 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const me = ac.me;
     if (me.status !== "free") throw new Error("You can't run corporate ops right now.");
     if (me.activeCall) throw new Error("Finish your current call first.");
+    if (isWeekend(ac.day)) throw new Error("Corporate switchboards are dark on weekends — Monday.");
     const corp = CORP_MAP[String(a.corpId ?? "")]; if (!corp) throw new Error("Unknown corporation.");
-    const stage = clamp(Number(a.stage ?? 0), 0, 2);
+    const stage = exactInt(a.stage ?? 0, 0, 2, "Corporate stage");
     const cs = ac.world.corps[corp.id]!;
     const sec = cs.security + (cs.hardenedDays > 0 ? 12 : 0);
     // SP: the stage trees ARE the Gatekeeper / Insider / Decision-Maker scripts
@@ -1052,7 +1149,7 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
       log: [
         { who: "System", text: `🎵 Hold music — ${stage === 0 ? "four" : stage === 1 ? "seven" : "eleven"} minutes of it. Corporate hold queues are a suspicion tax everybody pays.` },
         { who: `${corp.name} — ${corp.stages[stage]}`, text: spoken(persona.beats[0]?.v ?? "Hello?") },
-      ], sting: false, corpId: corp.id, corpStage: stage, startedMin: ac.world.clockMin, freeUsed: 0, maxSusp: 0,
+      ], sting: false, corpId: corp.id, corpStage: stage, startedMin: ac.world.clockMin, freeUsed: 0, maxSusp: clamp(persona.startSusp + Math.floor(sec / 4) + 2 * (stage + 1), 0, 95),
     };
     return `${corp.name}, stage ${stage + 1} (${corp.stages[stage]}). Shared security is at ${Math.round(sec)} — every operator who's hit them made this harder.`;
   },
@@ -1063,10 +1160,12 @@ export const callVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const reg = me.regulars[key];
     if (!reg || reg.trust < 40) throw new Error("That regular doesn't trust you enough to take an introduction yet.");
     const targetId = Number(a.toId);
+    if (targetId === ac.meId) throw new Error("You can't introduce yourself to your own regular.");
     const target = ac.other(targetId); if (!target) throw new Error("Partner not found.");
     const persona = PERSONA_MAP[key]; if (!persona) throw new Error("Unknown persona.");
-    target.queue.unshift({ id: `intro${ac.day}-${ac.meId}-${targetId}`, personaKey: key, name: persona.name, hint: `Introduced by ${me.profile.name}. They come pre-warmed.`, kind: persona.vertical });
-    target.regulars[key] = { trust: 30, closes: 0, lastDay: ac.day };
+    target.queue.unshift({ id: `intro${ac.day}-${ac.meId}-${targetId}`, personaKey: key, name: persona.name, hint: `Introduced by ${me.profile.name}. They come pre-warmed.`, kind: persona.vertical, premium: true, expiresDay: ac.day + 3 });
+    const existing = target.regulars[key];
+    if (!existing || existing.trust < 30) target.regulars[key] = { trust: 30, closes: existing?.closes ?? 0, lastDay: ac.day, lastPay: existing?.lastPay };
     return `${persona.name} will take ${target.profile.name}'s call — your name opened the door.`;
   },
 };
@@ -1078,7 +1177,8 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
     const cid = String(a.coworkerId ?? "");
     if (!COWORKERS.some((c) => c.id === cid)) throw new Error("Unknown coworker.");
     if (cid === w.informantId) {
-      if (!w.informantKnownBy.includes(ac.meId)) w.informantKnownBy.push(ac.meId);
+      if (w.informantKnownBy.includes(ac.meId)) return `Already confirmed: ${coworkerName(cid)} is the CI. Feed them from the Floor.`;
+      w.informantKnownBy.push(ac.meId);
       await ac.ev("system", `🕵️ THE INFORMANT — ${ac.me.profile.name} quietly confirmed the floor's CI: ${coworkerName(cid)}. The accusation stays off the books… for now.`, {}, ac.meId);
       return `Correct. ${coworkerName(cid)} is the CI. You can now feed them false info from the Floor.`;
     }
@@ -1091,6 +1191,8 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   async feedInformant(ac) {
     const w = ac.world;
     if (!w.informantKnownBy.includes(ac.meId)) throw new Error("You don't know who the CI is yet.");
+    if (ac.me.stance["fedInformantDay"] === ac.day) throw new Error("One beautiful lie a day — a second one starts contradicting the first.");
+    ac.me.stance["fedInformantDay"] = ac.day;
     w.informantFed = true;
     w.fedPressure = clamp(w.fedPressure - 5, 0, 100);
     bumpFed(ac, ac.me, -6, 0);
@@ -1099,7 +1201,8 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   },
 
   async lawyerUp(ac, a) {
-    const tier = clamp(Number(a.tier ?? 1), 1, 3);
+    const tier = exactInt(a.tier ?? 1, 1, 3, "Lawyer tier");
+    if (tier <= ac.me.lawyerTier) throw new Error(`Tier ${ac.me.lawyerTier} counsel is already retained — only an upgrade changes anything.`);
     const cost = [0, 400, 1500, 5000][tier]!;
     if (ac.me.balance < cost) throw new Error(`Tier ${tier} counsel costs ${money(cost)}.`);
     ac.me.balance -= cost; ac.me.lawyerTier = tier;
@@ -1108,6 +1211,7 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   },
 
   async hireFixer(ac) {
+    if (ac.me.fixerAccess) throw new Error("A fixer is already on retainer — he does not stack with himself.");
     if (ac.me.balance < 900) throw new Error("The fixer charges $900, cash, no receipt.");
     ac.me.balance -= 900; ac.me.fixerAccess = true;
     return "You have a fixer now. Case growth slows, seizures shrink. He does not exist.";
@@ -1144,9 +1248,9 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
     const me = ac.me;
     if (me.status !== "free") throw new Error("You're not free to run.");
     if (me.fedCase < 60 && me.stance[`warned:${ac.day}`] !== 1) throw new Error("No raid warning yet — running now just makes you a fugitive for fun.");
-    me.status = "fugitive"; me.activeCall = null;
+    me.status = "fugitive"; me.activeCall = null; me.queue = [];
     const cost = me.profile.bankId === "capone" ? 240 : 300;
-    me.balance = Math.max(0, me.balance - cost);
+    me.balance -= cost; // running costs money even from a negative balance
     await ac.ev("news", `🏃 FUGITIVE — ${me.profile.name} didn't come back from lunch. Bank frozen, desk cleaned out, one burner phone between them and Operation Dead Air.`, {}, ac.meId);
     return "You're running. Bank's frozen, offshore still answers. Couch-surf with a partner or buy into the safehouse network.";
   },
@@ -1160,6 +1264,7 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
       me.hostedBy = -1;
       return "The safehouse takes you in. Rotating couches, blackout curtains, no questions.";
     }
+    if (hostId === ac.meId) throw new Error("Your own couch is the first place they look.");
     const host = ac.other(hostId); if (!host) throw new Error("Host not found.");
     me.hostedBy = hostId;
     host.fedCase = clamp(host.fedCase + 3, 0, 130);
@@ -1180,8 +1285,9 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   async pleaNegotiate(ac) {
     const me = ac.me;
     if (me.status !== "jailed" && me.status !== "lifer") throw new Error("Plea deals are for the inside.");
+    if (me.stance["pleaNamed"]) throw new Error("You already named a name on this sentence. The table is closed.");
     me.pleaRounds++;
-    const offer = Math.max(10, 40 - me.pleaRounds * 7 + ri(-3, 3));
+    const offer = Math.min(50, 23 + me.pleaRounds * 7 + ri(-3, 3)); // holding out improves the offer, as the copy promises
     me.pleaOffer = offer;
     const lines = [
       `The AUSA slides a folder across the table. "Cooperate and we talk ${offer}% off. This offer expires when I stand up." She does not stand up.`,
@@ -1195,9 +1301,12 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   async pleaName(ac, a) {
     const me = ac.me;
     if (me.status !== "jailed" && me.status !== "lifer") throw new Error("Plea deals are for the inside.");
+    if (me.stance["pleaNamed"]) throw new Error("One name per sentence — the AUSA doesn't run a loyalty program.");
+    if (Number(a.targetId) === ac.meId) throw new Error("Naming yourself is a confession, not a plea deal.");
     const target = ac.other(Number(a.targetId));
     if (!target) throw new Error("Name a real operator.");
-    const cut = me.pleaOffer > 0 ? me.pleaOffer / 100 : 0.5; // negotiated offer, or the standing 50%
+    me.stance["pleaNamed"] = 1;
+    const cut = me.pleaOffer > 0 ? me.pleaOffer / 100 : 0.25; // negotiated offer, or the standing 25%
     target.fedCase = clamp(target.fedCase + 25, 0, 130);
     target.receipts.push({ text: `${me.profile.name} named you in a plea deal (Day ${ac.day})`, day: ac.day });
     // a snitch reveal poisons the room's trust in everyone (Phase 1 contagion)
@@ -1206,12 +1315,13 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
     if (me.status === "lifer") { me.status = "jailed"; me.jailReleaseDay = ac.day + 10; }
     me.pleaRounds = 0; me.pleaOffer = 0;
     ac.world.pleaNamer = me.profile.name;
-    ac.world.plaques.push({ id: Date.now() + ri(1, 999), title: "The Snitch", holder: me.profile.name, detail: `Named ${target.profile.name} for a shorter sentence`, season: seasonOf(ac.world, ac.day) });
+    ac.world.plaques.push({ id: plaqueId(ac.world), title: "The Snitch", holder: me.profile.name, detail: `Named ${target.profile.name} for a shorter sentence`, season: seasonOf(ac.world, ac.day) });
     await ac.ev("news", `🐀 PLEA DEAL — ${me.profile.name} is cooperating. ${target.profile.name}'s name is now in the federal file, in the informant's own handwriting-adjacent font.`, {}, ac.meId);
     return `You named ${target.profile.name}. Your time shrinks. The floor will know — the wire just told them.`;
   },
 
   async bailOut(ac, a) {
+    if (Number(a.targetId) === ac.meId) throw new Error("Bail comes from somebody on the outside.");
     const target = ac.other(Number(a.targetId));
     if (!target || (target.status !== "jailed")) throw new Error("They're not inside.");
     const cost = 800;
@@ -1226,7 +1336,7 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   },
 
   async appealFund(ac, a) {
-    const amount = clamp(Math.round(posAmt(a.amount)), 1, 1_000_000);
+    const amount = exactAmt(a.amount, 10, 1_000_000);
     const target = ac.other(Number(a.targetId));
     if (!target || target.status !== "lifer") throw new Error("Appeals are for lifers.");
     if (ac.me.balance < amount) throw new Error("Insufficient funds.");
@@ -1240,6 +1350,9 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   },
 
   async alibi(ac, a) {
+    if (Number(a.targetId) === ac.meId) throw new Error("An alibi for yourself, from yourself, is just a story.");
+    if (ac.me.stance[`alibi:${Number(a.targetId)}:${ac.day}`]) throw new Error("You already vouched for them today — one timeline per day.");
+    ac.me.stance[`alibi:${Number(a.targetId)}:${ac.day}`] = 1;
     const target = ac.other(Number(a.targetId));
     if (!target) throw new Error("Partner not found.");
     target.fedCase = clamp(target.fedCase - 8, 0, 130);
@@ -1255,7 +1368,10 @@ export const fedVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Pr
   },
 
   async huddle(ac, a) {
+    if (ac.me.stance["huddleDay"] === ac.day) throw new Error("One emergency huddle a day — the second one is just a meeting.");
+    ac.me.stance["huddleDay"] = ac.day;
     ac.world.huddle = { untilMin: ac.world.clockMin + 60, reason: String(a.reason ?? "Emergency").slice(0, 120) };
+    ac.world.fedPressure = clamp(ac.world.fedPressure - 2, 0, 100); // a coordinated floor is a quieter floor
     await ac.msg("group", ac.me.profile.name, `🚨 HUDDLE — ${ac.world.huddle.reason}. Everybody in here, now.`, ac.meId);
     await ac.ev("system", `🚨 EMERGENCY HUDDLE called by ${ac.me.profile.name}: ${ac.world.huddle.reason}`, {}, ac.meId);
     return "Huddle called. The group chat is the war room for the next hour.";
@@ -1270,10 +1386,10 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     if (me.status === "jailed" || me.status === "lifer") throw new Error("No transfers from inside.");
     const toId = Number(a.toId); const target = ac.other(toId);
     if (!target) throw new Error("Recipient not found.");
-    const rawAmount = Number(a.amount ?? 0);
-    if (!isFinite(rawAmount) || rawAmount <= 0) throw new Error("Enter an amount above $0.");
-    const amount = clamp(Math.round(rawAmount), 1, 10_000_000);
+    if (toId === ac.meId) throw new Error("Sending money to yourself is just moving it between pockets.");
+    const amount = exactAmt(a.amount, 1, 10_000_000);
     const via = String(a.via ?? "bank");
+    if (via !== "bank" && via !== "laundry") throw new Error("Pick a route: bank wire or the laundry.");
     let fee = 0;
     if (via === "laundry") { fee = Math.round(amount * 0.05); bumpFed(ac, me, amount / 900, 0.8); }
     else if (via === "bank") fee = me.profile.bankId === "cashapp" ? 0 : Math.round(amount * 0.01); // SP: Cash App transfers are free; bank wires cost 1%
@@ -1288,8 +1404,9 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
   async loanOffer(ac, a) {
     const toId = Number(a.toId); const target = ac.other(toId);
     if (!target) throw new Error("Borrower not found.");
-    const amount = clamp(Math.round(posAmt(a.amount)), 10, 1_000_000);
-    const dueDays = clamp(Math.round(Number(a.dueDays ?? 3)), 1, 14);
+    if (toId === ac.meId) throw new Error("Lending to yourself is not a loan, it's a diary entry.");
+    const amount = exactAmt(a.amount, 10, 1_000_000);
+    const dueDays = exactInt(a.dueDays ?? 3, 1, 14, "Due days");
     const id = Date.now() + ri(1, 9999);
     const owed = Math.round(amount * 1.1);
     ac.me.loans.push({ id, otherId: toId, otherName: target.profile.name, amount: owed, dueDay: ac.day + dueDays, dir: "owed" });
@@ -1337,8 +1454,9 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     const me = ac.me;
     const jur = JURISDICTIONS[String(a.jurisdiction ?? "")]; if (!jur) throw new Error("Pick a jurisdiction.");
     const jkey = String(a.jurisdiction) as keyof PlayerState["offshore"];
-    const amount = clamp(Math.round(posAmt(a.amount)), 10, 10_000_000);
+    const amount = exactAmt(a.amount, 10, 10_000_000);
     const dir = String(a.dir ?? "out");
+    if (dir !== "out" && dir !== "in") throw new Error("Direction is out or in.");
     if (dir === "out") {
       if (me.status === "jailed" || me.status === "lifer") throw new Error("No offshore moves from inside.");
       me.offshore[jkey] = me.offshore[jkey] ?? 0;
@@ -1365,16 +1483,14 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
         await ac.msg(`sys:${ac.meId}`, "Okafor Private Banking", "Welcome, valued client! Your funds are settled INSTANTLY. A relationship manager will be in touch. (They will. That's the problem.)");
         return `${money(amount - fee)} settled at Okafor — instantly. Too instantly. Somewhere, a task-force analyst just smiled at a wire alert with your name on it.`;
       }
-      // SP timing: Panama lands next morning — money in the pipe is not money in hand
-      if (jkey === "panama") {
-        me.pendingOffshore.push({ jur: "panama", amount: amount - fee, landDay: ac.day + 1 });
-        return `${money(amount - fee)} is in the Panama pipe (fee ${money(fee)}) — it lands tomorrow morning. Money in transit can't be seized, but it can't be spent either.`;
-      }
-      me.offshore[jkey] += amount - fee;
-      return `${money(amount - fee)} landed in ${jur.name} (fee ${money(fee)}). Offshore money survives seizures.`;
+      // Jurisdiction speeds are the printed ones: Panama and the Caymans
+      // land next morning, Dubai in two days, Okafor instantly (above).
+      const landIn = jkey === "dubai" ? 2 : 1;
+      me.pendingOffshore.push({ jur: jkey, amount: amount - fee, landDay: ac.day + landIn });
+      return `${money(amount - fee)} is in the ${jur.name} pipe (fee ${money(fee)}) — it lands ${landIn === 1 ? "tomorrow morning" : "in two days"}. Money in transit can't be seized, but it can't be spent either.`;
     }
-    const back = Math.min(amount, me.offshore[jkey]);
-    if (back <= 0) throw new Error("Nothing there to bring back.");
+    if ((me.offshore[jkey] ?? 0) < amount) throw new Error(`Only ${money(me.offshore[jkey] ?? 0)} sits in ${jur.name} — bring back that much or less.`);
+    const back = amount;
     me.offshore[jkey] -= back; me.balance += back;
     bumpFed(ac, me, back * jur.scrutiny / 150, 0);
     return `${money(back)} brought back onshore from ${jur.name}.`;
@@ -1383,15 +1499,16 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
   async marketBuy(ac, a) {
     const me = ac.me;
     const sym = String(a.sym ?? ""); const asset = ac.world.market[sym]; if (!asset || asset.dead) throw new Error("Unknown asset.");
-    const spend = clamp(posAmt(a.amount), 10, 100_000_000);
+    const spend = exactQty(a.amount, 10, 100_000_000, "Spend");
     if (me.status === "fugitive") throw new Error("Bank frozen — can't fund buys on the run.");
     if (me.balance < spend) throw new Error("Insufficient bank funds.");
     const feeRate = 0.005; // SP: flat desk fee — no bank halves it anymore
     const qty = (spend * (1 - feeRate)) / asset.price;
     me.balance -= spend;
     const cur = me.portfolio[sym] ?? { qty: 0, avg: 0 };
-    cur.avg = (cur.avg * cur.qty + asset.price * qty) / (cur.qty + qty); cur.qty += qty;
+    cur.avg = (cur.avg * cur.qty + spend) / (cur.qty + qty); cur.qty += qty; // cost basis includes the desk fee
     me.portfolio[sym] = cur;
+    if (asset.kind === "coin") asset.pool = (asset.pool ?? 0) + spend * (1 - feeRate); // buys fund the pool exits pay from
     asset.drift += 0.002 * Math.min(5, spend / 2000); // your own flow nudges the shared price
     return `Bought ${qty.toFixed(qty < 1 ? 4 : 2)} ${sym} @ ${money(asset.price)} — the whole room trades this same price.`;
   },
@@ -1401,20 +1518,28 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     if (me.status === "fugitive") throw new Error("Bank frozen — no market trading on the run, sells included. Offshore still answers.");
     const sym = String(a.sym ?? ""); const asset = ac.world.market[sym]; if (!asset) throw new Error("Unknown asset.");
     const pos = me.portfolio[sym]; if (!pos || pos.qty <= 0) throw new Error("No position.");
-    const qty = a.all ? pos.qty : Math.min(pos.qty, Number(a.qty ?? 0));
-    if (qty <= 0) throw new Error("Enter a quantity.");
+    const qty = a.all ? pos.qty : exactQty(a.qty, 0.0001, pos.qty);
     pos.qty -= qty;
-    const proceeds = qty * asset.price * 0.995;
+    const gross = qty * asset.price * 0.995;
+    let proceeds = gross;
+    if (asset.kind === "coin") {
+      asset.drift -= 0.004;
+      // Coin exits pay from the real pool, as the launch copy says. A dry
+      // pool pays what it has — paper value is not money.
+      proceeds = Math.min(gross, asset.pool ?? 0);
+      asset.pool = (asset.pool ?? 0) - proceeds;
+    }
     me.balance += proceeds;
-    if (asset.kind === "coin") { asset.drift -= 0.004; if (asset.pool) asset.pool = Math.max(0, asset.pool - qty * asset.price * 0.4); }
-    return `Sold ${qty.toFixed(qty < 1 ? 4 : 2)} ${sym} for ${money(proceeds)}.`;
+    return proceeds < gross
+      ? `Sold ${qty.toFixed(qty < 1 ? 4 : 2)} ${sym} — the pool only covered ${money(proceeds)} of the ${money(gross)} paper value. Liquidity is the whole game.`
+      : `Sold ${qty.toFixed(qty < 1 ? 4 : 2)} ${sym} for ${money(proceeds)}.`;
   },
 
   async shortOpen(ac, a) {
     const me = ac.me;
     if (me.status === "fugitive") throw new Error("Bank frozen — no market trading on the run. Offshore still answers.");
     const sym = String(a.sym ?? ""); const asset = ac.world.market[sym]; if (!asset) throw new Error("Unknown asset.");
-    const qty = clamp(posAmt(a.qty), 0.01, 1_000_000);
+    const qty = exactQty(a.qty, 0.01, 1_000_000);
     const margin = qty * asset.price * 0.5;
     if (me.balance < margin) throw new Error(`Shorting ${qty} ${sym} needs ${money(margin)} margin.`);
     // SP: shorting a corp you personally worked is insider trading — a crime, not a freebie
@@ -1426,6 +1551,14 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
       await ac.msg(`sys:${ac.meId}`, "Margin Desk", `Heads up: you shorted ${corp.name} after running its own operation. The SEC has a name for that, a form for that, and now a line on your case board for that.`);
     }
     me.balance -= margin;
+    const existing = me.shorts[sym];
+    if (existing) {
+      // A second short merges at a weighted entry — it never overwrites
+      // (and strands) the first position's margin.
+      existing.entry = (existing.entry * existing.qty + asset.price * qty) / (existing.qty + qty);
+      existing.qty += qty; existing.margin += margin;
+      return `Short added: now ${existing.qty} ${sym} @ ${money(existing.entry)} average, ${money(existing.margin)} margin posted. A spike can margin-call you.`;
+    }
     me.shorts[sym] = { qty, entry: asset.price, margin };
     return `Short open: ${qty} ${sym} @ ${money(asset.price)}, ${money(margin)} margin posted. A spike can margin-call you.`;
   },
@@ -1447,10 +1580,11 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     const name = String(a.name ?? "").trim().slice(0, 24); if (!name) throw new Error("Name your coin.");
     const sym = String(a.sym ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 5);
     if (!sym || ac.world.market[sym]) throw new Error("Ticker taken or invalid.");
-    const seed = clamp(Math.round(posAmt(a.seed)), 100, 10_000_000);
+    const seed = exactAmt(a.seed, 100, 10_000_000, "Seed");
     if (me.balance < seed) throw new Error("Insufficient funds to seed the pool.");
     me.balance -= seed;
-    ac.world.market[sym] = { sym, name, kind: "coin", price: 1, open: 1, high: 1, low: 1, history: [1], vol: 0.05, drift: 0, hype: 42, pool: seed, ownerId: ac.meId };
+    ac.world.market[sym] = { sym, name, kind: "coin", price: 1, open: 1, high: 1, low: 1, history: [1], vol: 0.05, drift: 0, hype: me.stance["rugRoyalty"] ? 52 : 42, pool: seed, ownerId: ac.meId };
+    delete me.stance["rugRoyalty"]; // Rug Royalty legacy perk, consumed at launch
     me.coinSym = sym; me.stats.coinsLaunched++;
     me.portfolio[sym] = { qty: seed * 0.4, avg: 1 };
     await ac.ev("news", `🪙 NEW COIN — ${me.profile.name} launched ${name} (${sym}) with ${money(seed)} of seed liquidity. The room can buy it, pump it, or bury it.`, {}, ac.meId);
@@ -1478,8 +1612,9 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     const asset = ac.world.market[me.coinSym]; if (!asset) throw new Error("Coin gone.");
     const out = Math.round((asset.pool ?? 0) * 0.92);
     me.balance += out;
-    asset.pool = 0; asset.price = Math.max(0.01, asset.price * 0.02); asset.hype = 0; asset.dead = true;
-    me.stats.rugPulls++;
+    asset.pool = (asset.pool ?? 0) - out; // the last 8% stays for holder exits; it does not evaporate
+    asset.price = Math.max(0.01, asset.price * 0.02); asset.hype = 0; asset.dead = true;
+    me.stats.rugPulls++; me.seasonRugPulls = (me.seasonRugPulls ?? 0) + 1;
     bumpFed(ac, me, 16, 5);
     // coworkers/players holding it burn stance
     for (const tp of ac.L.players) { const s = ac.other(tp.id); if (s && tp.id !== ac.meId && (s.portfolio[me.coinSym]?.qty ?? 0) > 0) { s.stance[`p:${ac.meId}`] = clamp((s.stance[`p:${ac.meId}`] ?? 0) - 25, -50, 100); s.receipts.push({ text: `${me.profile.name} rugged ${asset.name} — your bag went to near zero (Day ${ac.day})`, day: ac.day }); } }
@@ -1490,13 +1625,13 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
 
   async setAlert(ac, a) {
     const sym = String(a.sym ?? ""); if (!ac.world.market[sym]) throw new Error("Unknown asset.");
-    ac.me.alerts.push({ id: Date.now() + ri(1, 999), sym, dir: a.dir === "below" ? "below" : "above", price: Math.max(0.01, Number(a.price ?? 0)) });
+    ac.me.alerts.push({ id: Date.now() + ri(1, 999), sym, dir: a.dir === "below" ? "below" : "above", price: exactQty(a.price, 0.01, 1_000_000_000, "Alert price") });
     return "Alert set — the Margin Desk will message you when it trips.";
   },
 
   async addLimit(ac, a) {
     const sym = String(a.sym ?? ""); if (!ac.world.market[sym]) throw new Error("Unknown asset.");
-    ac.me.limitOrders.push({ id: Date.now() + ri(1, 999), sym, side: a.side === "sell" ? "sell" : "buy", qty: Math.max(0.01, Number(a.qty ?? 0)), price: Math.max(0.01, Number(a.price ?? 0)) });
+    ac.me.limitOrders.push({ id: Date.now() + ri(1, 999), sym, side: a.side === "sell" ? "sell" : "buy", qty: exactQty(a.qty, 0.01, 1_000_000), price: exactQty(a.price, 0.01, 1_000_000_000, "Limit price") });
     return "Limit order resting. It fills on a market tick through your price — even while you're offline.";
   },
 
@@ -1511,17 +1646,22 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
 // ---------- verbs: floor, politics, room systems ----------
 export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => Promise<string>> = {
   async scriptVote(ac, a) {
-    ac.world.scriptVotes[String(ac.meId)] = clamp(Number(a.idx ?? 0), 0, 2);
+    ac.world.scriptVotes[String(ac.meId)] = exactInt(a.idx ?? 0, 0, 2, "Script choice");
     return "Vote in. The winning script is tomorrow's floor-wide bonus.";
   },
 
   async joinBloc(ac, a) {
-    ac.me.blocId = String(a.blocId ?? "") || null;
+    const blocId = String(a.blocId ?? "");
+    if (blocId && !BLOCS.some((b) => b.id === blocId)) throw new Error("Unknown bloc.");
+    ac.me.blocId = blocId || null;
     return ac.me.blocId ? "Bloc joined. Their friends bury your complaints; their enemies are yours." : "Bloc left.";
   },
 
   async heatBuddy(ac, a) {
+    if (Number(a.toId) === ac.meId) throw new Error("A heat buddy is another operator.");
     const target = ac.other(Number(a.toId)); if (!target) throw new Error("Partner not found.");
+    const theirs = target.stance["heatbuddy"];
+    if (theirs && theirs !== ac.meId) throw new Error(`${target.profile.name} already has a heat buddy — that's their call to change, not yours.`);
     ac.me.stance["heatbuddy"] = Number(a.toId);
     target.stance["heatbuddy"] = ac.meId;
     return `Heat buddies with ${target.profile.name}: clean days bleed heat off both of you.`;
@@ -1529,13 +1669,16 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
 
   async sabotage(ac, a) {
     const me = ac.me;
+    if (Number(a.toId) === ac.meId) throw new Error("Sabotaging yourself is just a bad day with extra steps.");
     const target = ac.other(Number(a.toId)); if (!target) throw new Error("Target not found.");
     const kind = String(a.kind ?? "rumor");
+    if (kind !== "rumor" && kind !== "poach") throw new Error("Sabotage is a rumor or a poach.");
+    if (me.stance[`sab:${Number(a.toId)}:${ac.day}`]) throw new Error("You already hit them today — patterns get noticed.");
+    if (kind === "poach" && Object.keys(target.regulars).length === 0) throw new Error("They have no regulars worth poaching.");
     if (me.balance < 150) throw new Error("Sabotage costs $150 in favors and prints.");
     me.balance -= 150;
     if (kind === "poach") {
       const keys = Object.keys(target.regulars);
-      if (keys.length === 0) throw new Error("They have no regulars worth poaching.");
       const key = keys[0]!;
       delete target.regulars[key];
       me.regulars[key] = { trust: 25, closes: 0, lastDay: ac.day };
@@ -1548,7 +1691,9 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     me.stance[`sab:${Number(a.toId)}:${ac.day}`] = 1;
     // bounty auto-claim check (#12)
     for (const b of ac.world.bounties) {
-      if (b.targetId === Number(a.toId) && !b.claimedBy && b.posterId !== ac.meId) {
+      // A sabotage collects sabotage bounties; an expose bounty needs an
+      // exposure, not a rumor with good timing.
+      if (b.targetId === Number(a.toId) && !b.claimedBy && b.posterId !== ac.meId && b.kind === "sabotage") {
         b.claimedBy = me.profile.name; me.balance += b.amount;
         await ac.ev("system", `🎯 BOUNTY PAID — ${me.profile.name} collected ${money(b.amount)} on ${target.profile.name}. Proof was… sufficient.`, {}, ac.meId);
       }
@@ -1557,7 +1702,8 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async bountyPost(ac, a) {
-    const amount = clamp(Math.round(posAmt(a.amount)), 50, 1_000_000);
+    if (Number(a.toId) === ac.meId) throw new Error("A bounty on yourself is a cry for help, not a contract.");
+    const amount = exactAmt(a.amount, 50, 1_000_000);
     if (ac.me.balance < amount) throw new Error("Bounties are escrowed up front.");
     const target = ac.other(Number(a.toId)); if (!target) throw new Error("Target not found.");
     ac.me.balance -= amount;
@@ -1570,6 +1716,7 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const persona = PERSONA_MAP[key]; if (!persona) throw new Error("Unknown persona.");
     if (ac.world.blacklist.some((b) => b.personaKey === key)) throw new Error("Already on the shared blacklist.");
     ac.world.blacklist.push({ personaKey: key, label: persona.label, by: ac.me.profile.name });
+    for (const tp of ac.L.players) { const s = ac.other(tp.id); if (s) s.queue = s.queue.filter((q) => q.personaKey !== key); }
     await ac.ev("system", `🚫 BLACKLISTED — ${ac.me.profile.name} logged ${persona.name} (${persona.label}) as a sting risk. That number is dead for the whole room now.`, {}, ac.meId);
     return "Logged. Everyone's queue drops that number.";
   },
@@ -1581,11 +1728,15 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async planDelete(ac, a) {
+    const plan = ac.world.plans.find((p) => p.id === Number(a.id));
+    if (!plan) throw new Error("That plan is already gone.");
+    if (plan.author !== ac.me.profile.name && !ac.L.me.isHost) throw new Error("Only the plan's author (or the host) takes it down.");
     ac.world.plans = ac.world.plans.filter((p) => p.id !== Number(a.id));
     return "Plan removed.";
   },
 
   async gift(ac, a) {
+    if (Number(a.toId) === ac.meId) throw new Error("A gift to yourself is just your own money wearing a bow.");
     const target = ac.other(Number(a.toId)); if (!target) throw new Error("Recipient not found.");
     if (ac.me.balance < 25) throw new Error("A gift costs $25.");
     ac.me.balance -= 25; target.balance += 25;
@@ -1603,7 +1754,7 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async safehouseFund(ac, a) {
-    const amount = clamp(Math.round(posAmt(a.amount)), 10, 1_000_000);
+    const amount = exactAmt(a.amount, 10, 1_000_000);
     if (ac.me.balance < amount) throw new Error("Insufficient funds.");
     ac.me.balance -= amount; ac.world.safehouseFund += amount;
     ac.world.safehouseLevel = Math.min(3, Math.floor(ac.world.safehouseFund / 2500));
@@ -1621,7 +1772,7 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async betCreate(ac, a) {
-    const stake = clamp(Math.round(posAmt(a.stake)), 10, 100_000);
+    const stake = exactAmt(a.stake, 10, 100_000, "Stake");
     if (ac.me.balance < stake) throw new Error("Your stake is escrowed up front.");
     ac.me.balance -= stake;
     const bet = { id: Date.now() + ri(1, 999), creatorId: ac.meId, creatorName: ac.me.profile.name, desc: String(a.desc ?? "Side bet").slice(0, 120), kind: (a.kind === "firstCapture" ? "firstCapture" : "manual") as "firstCapture" | "manual", stake, entries: [], settled: false };
@@ -1643,18 +1794,27 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const bet = ac.world.bets.find((b) => b.id === Number(a.betId));
     if (!bet || bet.settled) throw new Error("Bet closed.");
     if (bet.creatorId !== ac.meId && !ac.L.me.isHost) throw new Error("Only the bet's creator (or host) settles it.");
-    bet.settled = true; bet.winnerName = String(a.winnerName ?? "").slice(0, 40);
+    const winningPick = String(a.winnerName ?? "").trim().slice(0, 40);
+    if (!winningPick) throw new Error("Name the winning pick to settle.");
+    bet.settled = true; bet.winnerName = winningPick;
     const potAmt = bet.stake * (bet.entries.length + 1);
-    const winners = bet.entries.filter((e) => e.name === bet.winnerName);
-    if (bet.winnerName === bet.creatorName) ac.me.balance += 0; // creator share handled below if also winner by name match in players
-    for (const tp of ac.L.players) { const s = ac.other(tp.id); if (s && s.profile.name === bet.winnerName) s.balance += Math.floor(potAmt / Math.max(1, winners.length || 1)); }
-    await ac.ev("system", `🎲 BET SETTLED — "${bet.desc}" pays ${bet.winnerName || "nobody"}.`, {}, ac.meId);
+    const winners = bet.entries.filter((e) => e.pick === winningPick);
+    if (winners.length === 0) {
+      const creator = ac.other(bet.creatorId); if (creator) creator.balance += bet.stake;
+      for (const e of bet.entries) { const holder = ac.other(e.playerId); if (holder) holder.balance += bet.stake; }
+      await ac.ev("system", `🎲 BET SETTLED — "${bet.desc}": nobody picked ${winningPick}, so every stake went back.`, {}, ac.meId);
+      return "Settled — no winning picks, stakes refunded.";
+    }
+    const share = Math.floor(potAmt / winners.length);
+    let remainder = potAmt - share * winners.length;
+    for (const win of winners) { const wp = ac.other(win.playerId); if (wp) wp.balance += share + (remainder-- > 0 ? 1 : 0); }
+    await ac.ev("system", `🎲 BET SETTLED — "${bet.desc}" pays the ${winningPick} pickers: ${winners.map((x) => x.name).join(", ")}.`, {}, ac.meId);
     return "Settled.";
   },
 
   async serviceList(ac, a) {
     const kind = String(a.kind ?? "leads");
-    const price = clamp(Math.round(posAmt(a.price)), 10, 100_000);
+    const price = exactAmt(a.price, 10, 100_000, "Price");
     ac.world.services.push({ id: Date.now() + ri(1, 999), sellerId: ac.meId, sellerName: ac.me.profile.name, kind: kind === "laundry" || kind === "fixer" ? kind : "leads", desc: String(a.desc ?? "").slice(0, 120), price });
     return "Listed on the Basement board. Your price, your reputation.";
   },
@@ -1665,11 +1825,12 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     if (svc.sellerId === ac.meId) throw new Error("That's your own listing.");
     if (ac.me.balance < svc.price) throw new Error("Insufficient funds.");
     const seller = ac.other(svc.sellerId); if (!seller) throw new Error("Seller gone.");
+    ac.world.services = ac.world.services.filter((x) => x.id !== svc.id); // a listing sells once
     ac.me.balance -= svc.price; seller.balance += svc.price;
     if (svc.kind === "leads") {
-      const keys = Object.keys(PERSONA_MAP).filter((k) => !PERSONA_MAP[k]!.sting);
+      const keys = Object.keys(PERSONA_MAP).filter((k) => { const pp = PERSONA_MAP[k]!; return !pp.sting && !pp.rare && !pp.bigot && pp.payout > 0 && !SCHEDULED_ONLY.has(k) && !k.startsWith("corp_"); });
       const key = pick(keys); const persona = PERSONA_MAP[key]!;
-      ac.me.queue.unshift({ id: `svc${Date.now()}`, personaKey: key, name: persona.name, hint: `Bought from ${svc.sellerName}. ${persona.hint}`, kind: persona.vertical });
+      ac.me.queue.unshift({ id: `svc${Date.now()}`, personaKey: key, name: persona.name, hint: `Bought from ${svc.sellerName}. ${persona.hint}`, kind: persona.vertical, premium: true, expiresDay: ac.day + 3 });
     } else if (svc.kind === "laundry") {
       ac.me.stance["svc:laundry"] = (ac.me.stance["svc:laundry"] ?? 0) + 1;
     } else {
@@ -1681,7 +1842,7 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
 
   async auctionBid(ac, a) {
     const auc = ac.world.auction; if (!auc) throw new Error("No live auction.");
-    const amount = clamp(Math.round(posAmt(a.amount)), 1, 1_000_000);
+    const amount = exactAmt(a.amount, 1, 1_000_000, "Bid");
     const cur = auc.bids[String(ac.meId)] ?? 0;
     const top = Math.max(0, ...Object.values(auc.bids));
     if (amount <= top) throw new Error(`Top bid is ${money(top)} — beat it.`);
@@ -1689,23 +1850,28 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     ac.me.balance -= amount - cur;
     // refund previous top bidder
     const prevTop = Object.entries(auc.bids).sort((x, y) => y[1] - x[1])[0];
-    if (prevTop && Number(prevTop[0]) !== ac.meId) { const prev = ac.other(Number(prevTop[0])); if (prev) prev.balance += prevTop[1]; }
+    if (prevTop && Number(prevTop[0]) !== ac.meId) { const prev = ac.other(Number(prevTop[0])); if (prev) prev.balance += prevTop[1]; delete auc.bids[prevTop[0]]; }
     auc.bids[String(ac.meId)] = amount;
     return `Top bid: yours at ${money(amount)}. Outbid refunds are instant.`;
   },
 
   async draftPick(ac, a) {
     const d = ac.world.draft; if (!d) throw new Error("No draft running.");
-    const turnPlayer = d.order[d.turnIdx % d.order.length];
+    if (d.season !== seasonOf(ac.world, ac.day)) throw new Error("That draft belongs to a finished season.");
+    const totalPicks = d.order.length; // order already holds the full 3-round snake
+    if (d.turnIdx >= totalPicks) throw new Error("The draft is complete.");
+    const turnPlayer = d.order[d.turnIdx];
     if (turnPlayer !== ac.meId) throw new Error("Not your pick — the snake draft is ordered.");
     const cid = String(a.coworkerId ?? "");
     const cw = COWORKERS.find((c) => c.id === cid); if (!cw) throw new Error("Unknown coworker.");
     const taken = Object.values(d.picked).flat();
     if (taken.includes(cid)) throw new Error("Already drafted.");
     if (ac.me.crew.some((c) => c.coworkerId === cid)) throw new Error("Already on your crew.");
+    if (ac.L.players.some((tp) => tp.id !== ac.meId && ac.other(tp.id)?.crew.some((c) => c.coworkerId === cid))) throw new Error("Already on another operator's crew.");
     ac.me.crew.push({ coworkerId: cid, loyalty: ri(45, 75), wage: Math.round(cw.skill * 6) });
     d.picked[String(ac.meId)] = [...(d.picked[String(ac.meId)] ?? []), cid];
     d.turnIdx++;
+    if (d.turnIdx >= totalPicks) ac.world.draft = null; // the snake ends; the board closes
     await ac.ev("system", `📋 DRAFT — ${ac.me.profile.name} drafts ${cw.name} (Season ${d.season}).`, {}, ac.meId);
     return `${cw.name} joins your crew at ${money(ac.me.crew[ac.me.crew.length - 1]!.wage)}/day.`;
   },
@@ -1714,6 +1880,7 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const cid = String(a.coworkerId ?? "");
     const cw = COWORKERS.find((c) => c.id === cid); if (!cw) throw new Error("Unknown coworker.");
     if (ac.me.crew.some((c) => c.coworkerId === cid)) throw new Error("Already on your crew.");
+    if (ac.L.players.some((tp) => tp.id !== ac.meId && ac.other(tp.id)?.crew.some((c) => c.coworkerId === cid))) throw new Error(`${cw.name} already works for another operator — people are not duplicated by hiring.`);
     const wage = Math.round(cw.skill * 9); // open-market hires cost more than draft picks
     ac.me.crew.push({ coworkerId: cid, loyalty: ri(35, 60), wage });
     ac.me.fedCase = clamp(ac.me.fedCase + 0.5, 0, 130);
@@ -1725,6 +1892,8 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
     const member = ac.me.crew.find((c) => c.coworkerId === cid);
     if (!member) throw new Error("Not on your crew.");
     ac.me.crew = ac.me.crew.filter((c) => c.coworkerId !== cid);
+    ac.me.center.staff = ac.me.center.staff.filter((x) => x !== cid);
+    delete ac.me.staffVerticals[cid];
     if (member.loyalty < 40 && Math.random() < 0.35) {
       bumpFed(ac, ac.me, 6, 1);
       return `${coworkerName(cid)} walked — and talked. Low-loyalty crew are a leak. Case +6.`;
@@ -1739,7 +1908,7 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
     const me = ac.me;
     const next = me.center.stage + 1;
     if (next > 4) throw new Error("Stage 4 is the ceiling — a full HQ.");
-    const cost = [0, 1500, 6000, 18000, 45000][next]!;
+    const cost = CENTER_STAGE_COSTS[next]!;
     if (me.balance < cost) throw new Error(`Stage ${next} costs ${money(cost)}.`);
     me.balance -= cost; me.center.stage = next;
     await ac.ev("news", `🏢 EMPIRE — ${me.profile.name}'s operation ${next === 1 ? "opens in a spare room" : next === 2 ? "takes a rented office" : next === 3 ? "takes a whole floor" : "becomes an HQ with its name on the door"}. Rent, wages, and raid exposure all just went up together.`, {}, ac.meId);
@@ -1750,9 +1919,10 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
     const piece = CENTER_PIECES[String(a.piece ?? "")]; if (!piece) throw new Error("Unknown piece.");
     if (ac.me.center.stage < piece.minStage) throw new Error(`Needs center stage ${piece.minStage}.`);
     if (ac.me.balance < piece.price) throw new Error(`${piece.name} costs ${money(piece.price)}.`);
+    const firstSoundproof = String(a.piece) === "soundproof" && !ac.me.center.pieces.includes("soundproof");
     ac.me.balance -= piece.price;
     ac.me.center.pieces.push(String(a.piece));
-    if (String(a.piece) === "soundproof") ac.me.fedCase = clamp(ac.me.fedCase - 5, 0, 130);
+    if (firstSoundproof) ac.me.fedCase = clamp(ac.me.fedCase - 5, 0, 130); // walls only quiet the file once
     return `${piece.name} installed. It earns — and it's on the forfeiture list if they ever come.`;
   },
 
@@ -1794,6 +1964,7 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
   async syndicateJoin(ac) {
     const s = ac.world.syndicate; if (!s) throw new Error("No syndicate yet.");
     if (s.owners.includes(ac.meId)) throw new Error("Already an owner.");
+    if ((s.formerOwners ?? []).includes(ac.meId)) throw new Error("You withdrew your share and left — the syndicate doesn't re-sell the same seat.");
     if (ac.me.balance < 1200) throw new Error("Buy-in is $1,200.");
     ac.me.balance -= 1200; s.balance += 1200; s.owners.push(ac.meId);
     return "You're an owner. The raid, when it comes, has your name on it too.";
@@ -1801,7 +1972,7 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
 
   async syndicateFund(ac, a) {
     const s = ac.world.syndicate; if (!s?.owners.includes(ac.meId)) throw new Error("Owners only.");
-    const amount = clamp(Math.round(posAmt(a.amount)), 10, 1_000_000);
+    const amount = exactAmt(a.amount, 10, 1_000_000);
     if (ac.me.balance < amount) throw new Error("Insufficient funds.");
     ac.me.balance -= amount; s.balance += amount;
     return `Syndicate treasury: ${money(s.balance)}.`;
@@ -1810,6 +1981,7 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
   async syndicateBuy(ac, a) {
     const s = ac.world.syndicate; if (!s?.owners.includes(ac.meId)) throw new Error("Owners only.");
     const piece = CENTER_PIECES[String(a.piece ?? "")]; if (!piece) throw new Error("Unknown piece.");
+    if (s.stage < piece.minStage) throw new Error(`Needs syndicate stage ${piece.minStage}.`);
     if (s.balance < piece.price) throw new Error(`The treasury needs ${money(piece.price)} for that.`);
     s.balance -= piece.price; s.pieces.push(String(a.piece));
     await ac.ev("system", `🏢 SYNDICATE — ${ac.me.profile.name} bought "${piece.name}" for the co-owned center.`, {}, ac.meId);
@@ -1827,10 +1999,17 @@ export const empireVerbs: Record<string, (ac: AC, a: Record<string, unknown>) =>
 
   async syndicateWithdraw(ac) {
     const s = ac.world.syndicate; if (!s?.owners.includes(ac.meId)) throw new Error("Owners only.");
+    // Withdrawing is leaving: equal share out, seat surrendered, no
+    // rejoin-and-drain loop against the remaining owners.
     const share = Math.floor(s.balance / s.owners.length);
-    if (share <= 0) throw new Error("Treasury's dry.");
     s.balance -= share; ac.me.balance += share;
-    return `Withdrew your ${money(share)} share.`;
+    s.owners = s.owners.filter((id) => id !== ac.meId);
+    s.formerOwners = [...new Set([...(s.formerOwners ?? []), ac.meId])];
+    if (s.owners.length === 0) {
+      ac.world.syndicate = null;
+      return `Withdrew your ${money(share)} share and closed the syndicate — last owner out turns off the lights.`;
+    }
+    return `Withdrew your ${money(share)} share and left the syndicate. The seat doesn't reopen.`;
   },
 
   async buyLifestyle(ac, a) {
@@ -1866,6 +2045,7 @@ const actResponse = z.object({ ok: z.literal(true), note: z.string() });
 type ActOk = z.infer<typeof actResponse>;
 
 async function withRoom(ctx: Ctx, args: { code: string; token: string }, fn: (ac: AC) => Promise<string>, opts?: { requireLive?: boolean }): Promise<ActOk> {
+  return withRoomLock(args.code, async () => {
   const db = ctx.db<typeof schema>();
   const L = await loadAuthed(db, args.code, args.token);
   if (!L) throw new Error("Session not found — rejoin the room.");
@@ -1892,6 +2072,7 @@ async function withRoom(ctx: Ctx, args: { code: string; token: string }, fn: (ac
   await saveAll(db, L);
   ctx.invalidateQueries();
   return { ok: true, note };
+  });
 }
 
 // ---------- Messages free-text responders (never-repeat, with memory) ----------
@@ -2070,19 +2251,22 @@ export const gameActions = {
     description: "Host-only room controls: start the season, pause or resume the world clock, remove a player, or end the season.",
     request: z.object({
       code: z.string().min(4).max(8), token: z.string().min(8).max(80),
-      action: z.enum(["start", "pause", "resume", "remove", "endSeason"]),
+      action: z.enum(["start", "pause", "resume", "remove", "endSeason", "transfer"]),
       targetId: z.number().optional(),
     }),
     response: actResponse,
     async handler(ctx, args): Promise<ActOk> {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found.");
       if (L.me.isHost !== 1) throw new Error("Only the host runs this room.");
       if (args.action === "start") {
+        if (L.room.phase !== "lobby") throw new Error("The season is already running — start is a one-time door.");
         L.room.phase = "live";
         L.world.lastTickMs = Date.now();
-        if (L.world.scriptOptions.length === 0) { L.world.scriptOptions = rollScriptOptions(); L.world.scriptDay = 1; }
+        if (L.world.scriptOptions.length === 0) L.world.scriptOptions = rollScriptOptions();
+        L.world.scriptDay = dayIndexOf(L.world.clockMin);
         const day = dayIndexOf(L.world.clockMin);
         for (const tp of L.players) { const s = L.states.get(tp.id); if (s) genQueue(L.world, s, tp.id, day); }
         const ids = L.players.filter((p) => p.removed === 0).map((p) => p.id);
@@ -2096,22 +2280,46 @@ export const gameActions = {
         await postEvent(db, L.room, L.world, "news", `📞 SEASON 1 IS LIVE — Sal's floor opens with ${ids.length} operator${ids.length === 1 ? "" : "s"} on the phones. The season runs ${L.world.seasonLen} days. The draft board is open, quotas are posted, and Operation Dead Air is already listening.`, {});
         await postMessage(db, L.room, "group", "Salvatore 'Sal' Romano", "Season's live. Draft your crews, mind the quota law — quotas climb 10% a tier, payouts climb 15%. I printed it. It's fair. WORK.");
       } else if (args.action === "pause") {
+        if (L.room.phase !== "live") throw new Error("Only a live world pauses.");
         L.room.phase = "paused"; L.world.lastTickMs = Date.now();
       } else if (args.action === "resume") {
+        if (L.room.phase !== "paused") throw new Error("Only a paused world resumes — start the season from the lobby instead.");
         L.room.phase = "live"; L.world.lastTickMs = Date.now();
       } else if (args.action === "remove") {
         const target = L.players.find((p) => p.id === args.targetId);
         if (!target || target.id === L.me.id) throw new Error("Pick another player to remove.");
         await db.update(schema.players).set({ removed: 1 }).where(eq(schema.players.id, target.id));
+        target.removed = 1; // keep memory in step so saveAll cannot resurrect them
         const ts = L.states.get(target.id);
+        // Mid-call removal must free the shared persona immediately.
+        if (ts?.activeCall) {
+          const pool = L.world.pool[ts.activeCall.personaKey];
+          if (pool && pool.busyBy === target.id) { pool.busyBy = null; pool.cooldownUntil = Math.max(pool.cooldownUntil, L.world.clockMin + 60); }
+          ts.activeCall = null;
+        }
+        if (ts) ts.duoInvite = null;
+        for (const s of L.states.values()) {
+          if (s.duoInvite?.fromId === target.id) s.duoInvite = null;
+          if (s.activeCall?.duoWith === target.id) { delete s.activeCall.duoWith; delete s.activeCall.duoSplit; }
+        }
         await postEvent(db, L.room, L.world, "system", `🚪 ${ts?.profile.name ?? "An operator"} was removed from the floor by the host.`, {}, target.id);
+      } else if (args.action === "transfer") {
+        const target = L.players.find((p) => p.id === args.targetId && p.removed === 0);
+        if (!target || target.id === L.me.id) throw new Error("Pick another operator to hand the room to.");
+        L.me.isHost = 0;
+        target.isHost = 1;
+        L.room.hostPlayerId = target.id;
+        const ts = L.states.get(target.id);
+        await postEvent(db, L.room, L.world, "system", `👑 ${ts?.profile.name ?? "An operator"} is host now — the room keys changed hands.`, {}, target.id);
       } else if (args.action === "endSeason") {
+        if (L.room.phase !== "live" && L.room.phase !== "paused") throw new Error("No running season to close.");
         L.room.phase = "ended";
         await postEvent(db, L.room, L.world, "news", `🏁 The host closed the season. The Trophy Wall keeps the receipts.`, {});
       }
       await saveAll(db, L);
       ctx.invalidateQueries();
       return { ok: true, note: `Host action: ${args.action}` };
+      });
     },
   }),
 
@@ -2126,11 +2334,15 @@ export const gameActions = {
       return withRoom(ctx, args, async (ac) => {
         const me = ac.me;
         const thread = args.thread;
-        const allowed = thread === "group" || thread.startsWith(`sal:${ac.meId}`) || thread.startsWith(`mom:${ac.meId}`) || thread.startsWith(`npc:${ac.meId}:`) || thread.startsWith("dm:");
+        const npcId = thread.startsWith(`npc:${ac.meId}:`) ? thread.slice(`npc:${ac.meId}:`.length) : "";
+        const allowed = thread === "group" || thread === `sal:${ac.meId}` || thread === `mom:${ac.meId}`
+          || COWORKERS.some((c) => c.id === npcId) || thread.startsWith("dm:");
         if (!allowed) throw new Error("Unknown thread.");
         if (thread.startsWith("dm:")) {
-          const parts = thread.split(":").map(Number);
-          if (!parts.includes(ac.meId)) throw new Error("Not your thread.");
+          const parts = thread.split(":").slice(1).map(Number);
+          if (parts.length !== 2 || !parts.includes(ac.meId) || !parts.every((id) => ac.other(id))) {
+            throw new Error("Not your thread.");
+          }
         }
         await ac.msg(thread, me.profile.name, args.body, ac.meId);
         if (thread.startsWith("sal:")) {
@@ -2161,12 +2373,13 @@ export const gameActions = {
     }),
     response: actResponse,
     async handler(ctx, args): Promise<ActOk> {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found.");
       const rows = await db.select().from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
       const row = rows[0]; if (!row || row.roomId !== L.room.id) throw new Error("Message not found.");
-      const reactions = JSON.parse(row.reactions) as Record<string, string[]>;
+      const reactions = safeJsonRecord(row.reactions) as Record<string, string[]>;
       const name = L.myState.profile.name;
       const list = reactions[args.emoji] ?? [];
       reactions[args.emoji] = list.includes(name) ? list.filter((n) => n !== name) : [...list, name];
@@ -2174,6 +2387,7 @@ export const gameActions = {
       await db.update(schema.messages).set({ reactions: JSON.stringify(reactions) }).where(eq(schema.messages.id, args.messageId));
       ctx.invalidateQueries();
       return { ok: true, note: "Reaction updated." };
+      });
     },
   }),
 
@@ -2185,12 +2399,13 @@ export const gameActions = {
     }),
     response: actResponse,
     async handler(ctx, args): Promise<ActOk> {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found.");
       const rows = await db.select().from(schema.events).where(eq(schema.events.id, args.eventId)).limit(1);
       const row = rows[0]; if (!row || row.roomId !== L.room.id) throw new Error("Story not found.");
-      const data = JSON.parse(row.data) as Record<string, unknown>;
+      const data = safeJsonRecord(row.data);
       const reactions = (data.reactions ?? {}) as Record<string, string[]>;
       const name = L.myState.profile.name;
       const list = reactions[args.emoji] ?? [];
@@ -2200,6 +2415,7 @@ export const gameActions = {
       await db.update(schema.events).set({ data: JSON.stringify(data) }).where(eq(schema.events.id, args.eventId));
       ctx.invalidateQueries();
       return { ok: true, note: "Reaction updated." };
+      });
     },
   }),
 
@@ -2211,6 +2427,7 @@ export const gameActions = {
     }),
     response: z.object({ ok: z.literal(true), note: z.string(), deliveredTo: z.string() }),
     async handler(ctx, args) {
+      return withRoomLock(args.code, async () => {
       const db = ctx.db<typeof schema>();
       const L = await loadAuthed(db, args.code, args.token);
       if (!L) throw new Error("Session not found.");
@@ -2220,6 +2437,7 @@ export const gameActions = {
       if (hostId !== L.me.id) await postMessage(db, L.room, `sys:${hostId}`, "Bug Reports", `${L.myState.profile.name} filed a bug report — it's in your Messages under Bug Reports.`);
       ctx.invalidateQueries();
       return { ok: true as const, note: "Report delivered to the host's Messages.", deliveredTo: hostState?.profile.name ?? "the host" };
+      });
     },
   }),
 };
