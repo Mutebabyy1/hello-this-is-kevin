@@ -112,6 +112,7 @@ export interface LegacyCard {
 
 export interface Syndicate {
   owners: number[];
+  formerOwners?: number[]; // withdrew their share and left; cannot rejoin to drain the treasury
   stage: number;
   pieces: string[];
   staff: string[];
@@ -182,7 +183,7 @@ export interface WorldState {
   stickyIdx: number;
   challenge: { desc: string; target: number; kind: string; reward: number; day: number } | null;
   contracts: { id: number; client: string; desc: string; kind: string; n: number; reward: number }[];
-  favors: { id: number; fromId: string; text: string; reward: string; day: number }[];
+  favors: { id: number; fromId: string; text: string; reward: string; day: number; heat?: number; cred?: number; stance?: number }[];
   rivalName: string;
   rivalNetWorth: number;
   rivalSal: boolean; // Sal himself is the rival after someone quits him
@@ -217,6 +218,7 @@ export interface ActiveCall {
   usedFreeTextFinal?: boolean;
   stanceFlavor?: string;
   bigotMeter?: number; bigotRanted?: boolean;
+  freeTrustGained?: number; // trust bought with free text on this call (capped; see callText)
   freeReplies?: string[]; // free-text reply lines this persona has already used on THIS call (never-repeat)
 }
 
@@ -241,6 +243,7 @@ export interface QueueItem {
   premium?: boolean;
   quick?: string; // SP quick-call flavor: noanswer | wrong | voicemail
   inbound?: boolean;
+  expiresDay?: number; // bought/inbound leads survive rollover until this day
 }
 
 export interface PlayerState {
@@ -284,7 +287,7 @@ export interface PlayerState {
   confiscated: string[];
   graceDays: number;
   whisperLeft: number;
-  duoInvite: { fromId: number; fromName: string; split: number } | null;
+  duoInvite: { fromId: number; fromName: string; split: number; day?: number } | null;
   loans: { id: number; otherId: number; otherName: string; amount: number; dueDay: number; dir: "owe" | "owed" | "pending" }[];
   stance: Record<string, number>;
   receipts: { text: string; day: number }[];
@@ -294,6 +297,8 @@ export interface PlayerState {
     transfers: number; corpCloses: number; shreds: number; daysPlayed: number;
   };
   seasonEarned: number;
+  seasonCaptures?: number; // captures THIS season (Last Free / Ghost Start); absent on older saves
+  seasonRugPulls?: number; // rug pulls THIS season (Rug King / Rug Royalty)
   endedSeason: number;
   momThreadDay: number;
   journalistTalked: number;
