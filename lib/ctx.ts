@@ -27,6 +27,7 @@ const DB_PATH = join(DATA_DIR, "kevin.db");
 
 const sqlite = new Database(DB_PATH, { create: true });
 sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+sqlite.exec("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
 
 // Apply the game's own migrations, in order. Each statement is run on its
 // own and "already applied" errors (existing table / duplicate column)
@@ -54,7 +55,18 @@ sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
 }
 
-const db = drizzle(sqlite, { schema });
+const rawDb = drizzle(sqlite, { schema });
+// The game code calls db.batch([...]) — a D1-shaped API the Muse host
+// provides and drizzle's bun-sqlite driver does not. Provide it here as one
+// synchronous transaction, so a multi-statement save still lands whole.
+const runBatch = sqlite.transaction((stmts: any[]) => stmts.map((st) => st.run()));
+const db: any = new Proxy(rawDb, {
+  get(target: any, prop: string | symbol) {
+    if (prop === "batch") return async (stmts: any[]) => runBatch(stmts);
+    const v = target[prop];
+    return typeof v === "function" ? v.bind(target) : v;
+  },
+});
 
 // ---------------------------------------------------------------------
 
