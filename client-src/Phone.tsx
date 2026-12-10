@@ -7,7 +7,7 @@ ShoppingBag, TrendingUp, Trophy, Users,
 } from "lucide-react";
 import { api } from "./api";
 import type { Session } from "./Lobby";
-import { GameCtx, fmt, fmtPrice, type GameCtxValue } from "./ui";
+import { GameCtx, SearchBox, fmt, fmtPrice, plural, type GameCtxValue } from "./ui";
 import type { Snap } from "./snap";
 import { PhoneApp, LeadsApp } from "./apps/calls";
 import { MessagesApp } from "./apps/chat";
@@ -63,9 +63,21 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
     return () => window.removeEventListener("kevin-prefs", read);
   }, []);
 
+  // Static metadata (banks/personas/scripts) is most of the poll payload
+  // and never changes within a build: fetch it once, then tell the server
+  // we have it so every later poll omits it. A reload refetches it fresh.
+  const metaRef = useRef<{ version: string; meta: Snap["meta"] } | null>(null);
   const stateQ = useQuery({
     queryKey: ["state", session.code],
-    queryFn: () => api.getState({ code: session.code, token: session.token }),
+    queryFn: async () => {
+      const r = await api.getState({
+        code: session.code, token: session.token,
+        haveMetaVersion: metaRef.current?.version,
+      });
+      const raw = r.snap as Snap & { meta: Snap["meta"] | null; metaVersion?: string };
+      if (raw.meta && raw.metaVersion) metaRef.current = { version: raw.metaVersion, meta: raw.meta };
+      return { snap: { ...raw, meta: raw.meta ?? metaRef.current?.meta } as Snap };
+    },
     refetchInterval: 2500,
   });
   const snap = stateQ.data?.snap as Snap | undefined;
@@ -83,30 +95,52 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
     onSuccess: (r) => { toast(r.note); invalidate(); },
     onError: (e) => toast(e instanceof Error ? e.message : "That didn't work."),
   });
-  const act = useCallback(async (kind: string, args?: Record<string, unknown>) => { await actMut.mutateAsync({ kind, args }).catch(() => undefined); }, [actMut]);
+  // Double-tap guard: an identical action already in flight is not sent
+  // twice (a rapid second tap on a call line used to advance the next
+  // beat with a line the player never picked). Different actions, and
+  // repeats after the first lands, go through normally.
+  const inFlight = useRef(new Map<string, Promise<void>>());
+  const coalesce = useCallback((key: string, run: () => Promise<void>): Promise<void> => {
+    const existing = inFlight.current.get(key);
+    if (existing) return existing;
+    const p = run().finally(() => { inFlight.current.delete(key); });
+    inFlight.current.set(key, p);
+    return p;
+  }, []);
+  const act = useCallback(async (kind: string, args?: Record<string, unknown>) => {
+    await coalesce(`act:${kind}:${JSON.stringify(args ?? {})}`, async () => { await actMut.mutateAsync({ kind, args }).catch(() => undefined); });
+  }, [actMut, coalesce]);
 
   const chatMut = useMutation({
     mutationFn: async (v: { thread: string; body: string }) => await api.sendChat({ code: session.code, token: session.token, thread: v.thread, body: v.body }),
     onSuccess: () => invalidate(),
     onError: (e) => toast(e instanceof Error ? e.message : "Message failed."),
   });
-  const sendChat = useCallback(async (thread: string, body: string) => { await chatMut.mutateAsync({ thread, body }).catch(() => undefined); }, [chatMut]);
+  const sendChat = useCallback(async (thread: string, body: string) => {
+    await coalesce(`chat:${thread}:${body}`, async () => { await chatMut.mutateAsync({ thread, body }).catch(() => undefined); });
+  }, [chatMut, coalesce]);
   const reactMsgMut = useMutation({
     mutationFn: async (v: { messageId: number; emoji: string }) => await api.reactMessage({ code: session.code, token: session.token, messageId: v.messageId, emoji: v.emoji }),
     onSuccess: () => invalidate(),
   });
-  const reactMessage = useCallback(async (messageId: number, emoji: string) => { await reactMsgMut.mutateAsync({ messageId, emoji }).catch(() => undefined); }, [reactMsgMut]);
+  const reactMessage = useCallback(async (messageId: number, emoji: string) => {
+    await coalesce(`reactMsg:${messageId}:${emoji}`, async () => { await reactMsgMut.mutateAsync({ messageId, emoji }).catch(() => undefined); });
+  }, [reactMsgMut, coalesce]);
   const reactEvtMut = useMutation({
     mutationFn: async (v: { eventId: number; emoji: string }) => await api.reactEvent({ code: session.code, token: session.token, eventId: v.eventId, emoji: v.emoji }),
     onSuccess: () => invalidate(),
   });
-  const reactEvent = useCallback(async (eventId: number, emoji: string) => { await reactEvtMut.mutateAsync({ eventId, emoji }).catch(() => undefined); }, [reactEvtMut]);
+  const reactEvent = useCallback(async (eventId: number, emoji: string) => {
+    await coalesce(`reactEvt:${eventId}:${emoji}`, async () => { await reactEvtMut.mutateAsync({ eventId, emoji }).catch(() => undefined); });
+  }, [reactEvtMut, coalesce]);
   const hostMut2 = useMutation({
-    mutationFn: async (v: { action: "start" | "pause" | "resume" | "remove" | "endSeason"; targetId?: number }) => await api.hostControl({ code: session.code, token: session.token, action: v.action, targetId: v.targetId }),
+    mutationFn: async (v: { action: "start" | "pause" | "resume" | "remove" | "endSeason" | "transfer"; targetId?: number }) => await api.hostControl({ code: session.code, token: session.token, action: v.action, targetId: v.targetId }),
     onSuccess: (r) => { toast(r.note); invalidate(); },
     onError: (e) => toast(e instanceof Error ? e.message : "Host action failed."),
   });
-  const host = useCallback(async (action: "start" | "pause" | "resume" | "remove" | "endSeason", targetId?: number) => { await hostMut2.mutateAsync({ action, targetId }).catch(() => undefined); }, [hostMut2]);
+  const host = useCallback(async (action: "start" | "pause" | "resume" | "remove" | "endSeason" | "transfer", targetId?: number) => {
+    await coalesce(`host:${action}:${targetId ?? ""}`, async () => { await hostMut2.mutateAsync({ action, targetId }).catch(() => undefined); });
+  }, [hostMut2, coalesce]);
   const bugMut = useMutation({
     mutationFn: async (report: string) => await api.reportBug({ code: session.code, token: session.token, report }),
   });
@@ -159,10 +193,10 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
     <GameCtx.Provider value={ctxValue}>
       <div className={`mx-auto flex min-h-dvh w-full max-w-[430px] flex-col ${prefs.rm ? "reduce-motion" : ""} ${prefs.ls ? "ls-wide" : ""}`} style={{ background: "var(--teal)", zoom: prefs.ts !== 1 ? prefs.ts : undefined, ...(prefs.cb ? { "--red": "#f97316", "--accent": "#38bdf8" } as React.CSSProperties : {}) }}>
         {/* status bar */}
-        <div className="flex items-center justify-between px-4 pb-1 pt-3 text-xs font-mono" style={{ color: "var(--text)" }}>
-          <span>{snap.world.timeLabel}</span>
-          <span>{snap.world.dateLabel} · {snap.world.weather.icon} {snap.world.weather.label}</span>
-          <span style={{ color: snap.world.fedPressure >= 70 ? "var(--red)" : "var(--dim)" }}>FEDS {snap.world.fedPressure}%</span>
+        <div className="flex items-center justify-between gap-2 px-4 pb-1 pt-3 font-mono text-[11px]" style={{ color: "var(--text)" }}>
+          <span className="whitespace-nowrap">{snap.world.timeLabel}</span>
+          <span className="min-w-0 flex-1 truncate text-center">{snap.world.dateLabel} · {snap.world.weather.icon} {snap.world.weather.label}</span>
+          <span className="whitespace-nowrap" style={{ color: snap.world.fedPressure >= 70 ? "var(--red)" : "var(--dim)" }}>FEDS {snap.world.fedPressure}%</span>
         </div>
         {snap.room.phase === "paused" && <div className="px-4 py-1 text-center text-xs font-semibold" style={{ background: "var(--amber)", color: "#1a1205" }}>WORLD PAUSED BY HOST — the clock is frozen</div>}
         {me.status !== "free" && (
@@ -178,7 +212,7 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
           {inLobby ? (
             <WaitingRoom snap={snap} session={session} onLeave={onLeave} />
           ) : activeApp ? (
-            <div className="flat-scroll h-full overflow-y-auto px-3 pt-2" style={{ paddingBottom: "max(7rem, calc(env(safe-area-inset-bottom) + 5.5rem))" }}>
+            <div data-app-scroll className="flat-scroll h-full overflow-y-auto px-3 pt-2" style={{ paddingBottom: "max(7rem, calc(env(safe-area-inset-bottom) + 5.5rem))" }}>
               <div className="mb-2 flex items-center gap-2">
                 <activeApp.icon size={20} color={activeApp.color} />
                 <h2 className="text-lg font-bold">{activeApp.name}</h2>
@@ -212,7 +246,7 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
                   </div>
                   <div className="mt-1 flex justify-between text-xs" style={{ color: "var(--dim)" }}>
                     <span>Heat {Math.round(me.heat)} · Case {Math.round(me.fedCase)}</span>
-                    <span>{snap.players.filter((p) => p.online).length}/{snap.players.length} operators online</span>
+                    <span>{snap.players.filter((p) => p.online).length}/{snap.players.length} {plural(snap.players.length, "operator", "operators")} online</span>
                   </div>
                 </button>
                 <button type="button" className="mt-1 text-[11px] font-medium" style={{ color: "var(--dim)" }} aria-label="Change widget main stat"
@@ -225,7 +259,7 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
               {me.lastRecap && (
                 <div className="mt-3 rounded-2xl p-3" style={{ background: "#0c1d1f", border: "1px solid var(--border)" }}>
                   <p className="text-xs font-bold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Yesterday, on the floor</p>
-                  <p className="mt-1 text-sm">Earned {fmt(me.lastRecap.earned)} across {me.lastRecap.calls} calls · heat ended at {me.lastRecap.heatDelta} · top market move: {me.lastRecap.marketMove}</p>
+                  <p className="mt-1 text-sm">Earned {fmt(me.lastRecap.earned)} across {me.lastRecap.calls} {plural(me.lastRecap.calls, "call", "calls")} · heat ended at {me.lastRecap.heatDelta} · top market move: {me.lastRecap.marketMove}</p>
                 </div>
               )}
 
@@ -271,12 +305,15 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
               <h3 className="text-base font-bold">While you were gone…</h3>
               <p className="text-xs" style={{ color: "var(--dim)" }}>The world kept moving. Here's what touched your name and your money.</p>
               <ul className="mt-3 space-y-2">
-                {snap.catchup.map((c) => (
+                {snap.catchup.slice(0, 15).map((c) => (
                   <li key={c.seq} className="rounded-xl p-2 text-sm" style={{ background: "var(--surface2)" }}>
                     <span className="block text-[11px] font-mono" style={{ color: "var(--dim)" }}>{c.label}</span>{c.text}
                   </li>
                 ))}
               </ul>
+              {snap.catchup.length > 15 && (
+                <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>…and {snap.catchup.length - 15} more {plural(snap.catchup.length - 15, "item", "items")} on the News wire.</p>
+              )}
               <button type="button" className="mt-4 w-full rounded-xl px-4 py-2 font-semibold" style={{ background: "var(--accent)", color: "#06251b" }}
                 onClick={() => setCatchupSeen(snap.catchup[snap.catchup.length - 1]!.seq)}>
                 Back to the floor
@@ -308,6 +345,8 @@ function AppGrid({ apps, badges, onOpen }: { apps: AppDef[]; snap: Snap; badges:
 }
 
 function AppLibrary({ snap, badges, onOpen }: { snap: Snap; badges: Record<string, number>; onOpen: (id: string) => void }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
   const groups: { title: string; ids: string[] }[] = [
     { title: "Money", ids: ["bank", "offshore", "markets", "store"] },
     { title: "Work", ids: ["phone", "leads", "floor", "empire"] },
@@ -317,11 +356,12 @@ function AppLibrary({ snap, badges, onOpen }: { snap: Snap; badges: Record<strin
   return (
     <div className="flat-scroll max-h-full overflow-y-auto pr-1" style={{ paddingBottom: "max(5rem, calc(env(safe-area-inset-bottom) + 3.5rem))" }}>
       <h3 className="mb-2 text-base font-bold">App Library</h3>
-      {groups.map((g) => (
+      <SearchBox label="Search apps" value={query} onChange={setQuery} placeholder="Search apps…" />
+      {groups.filter((g) => !q || g.ids.some((id) => APPS.find((x) => x.id === id)!.name.toLowerCase().includes(q))).map((g) => (
         <div key={g.title} className="mb-3">
           <p className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--dim)" }}>{g.title}</p>
           <div className="overflow-hidden rounded-2xl" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
-            {g.ids.map((id, i) => {
+            {g.ids.filter((id) => !q || APPS.find((x) => x.id === id)!.name.toLowerCase().includes(q)).map((id, i) => {
               const a = APPS.find((x) => x.id === id)!;
               return (
                 <button key={id} type="button" className="flex w-full items-center gap-3 px-3 py-2.5 text-left" style={{ borderTop: i === 0 ? "none" : "1px solid var(--border)" }} onClick={() => onOpen(id)}>
@@ -342,7 +382,7 @@ function AppLibrary({ snap, badges, onOpen }: { snap: Snap; badges: Record<strin
 function WaitingRoom({ snap, session, onLeave }: { snap: Snap; session: Session; onLeave: () => void }) {
   const qc = useQueryClient();
   const hostMut = useMutation({
-    mutationFn: async (action: "start" | "pause" | "resume" | "remove" | "endSeason") => await api.hostControl({ code: session.code, token: session.token, action }),
+    mutationFn: async (action: "start" | "pause" | "resume" | "remove" | "endSeason" | "transfer") => await api.hostControl({ code: session.code, token: session.token, action }),
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ["state", session.code] }); },
   });
   return (
@@ -362,7 +402,7 @@ function WaitingRoom({ snap, session, onLeave }: { snap: Snap; session: Session;
         ))}
       </div>
       <p className="mt-4 text-center text-xs" style={{ color: "var(--dim)" }}>
-        Season {snap.world.seasonLen} days · pace {snap.room.pace}× · the world starts when the host says go. Solo is fine too — the NPC floor fills the room.
+        Season length: {snap.world.seasonLen} days · pace {snap.room.pace}× · the world starts when the host says go. Solo is fine too — the NPC floor fills the room.
       </p>
       {snap.me.isHost ? (
         <button type="button" className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3 font-bold disabled:opacity-40" style={{ background: "var(--accent)", color: "#06251b" }}

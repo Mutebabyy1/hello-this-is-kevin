@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Phone as PhoneIcon, Users } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { api } from "./api";
 import type { Actions } from "../../server/src/actions";
-import { BANKS, DIALOGUE_LINES, GENDERS, HOMETOWNS, PERSONA_COUNT, SKINS } from "../../server/src/content";
+import { BANKS, GENDERS, HOMETOWNS, SKINS } from "../../server/src/defs";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -27,7 +27,7 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
   const [name, setName] = useState("");
   const [gender, setGender] = useState("Male");
   const [skin, setSkin] = useState(SKINS[2]!);
-  const [bankId, setBankId] = useState(BANKS[0]!.id);
+  const [bankId, setBankId] = useState<"chime" | "chase" | "wells" | "bofa" | "capone" | "cashapp" | "navyfed" | "sofi">("chime");
   const [hometown, setHometown] = useState(HOMETOWNS[0]!);
   const [customTown, setCustomTown] = useState("");
   const [pace, setPace] = useState(1);
@@ -36,6 +36,12 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
   const [importCode, setImportCode] = useState("");
   const [error, setError] = useState("");
   const [rooms, setRooms] = useState<SavedRoom[]>(loadRooms);
+  const [roomsShown, setRoomsShown] = useState(3);
+  const countsQ = useQuery({
+    queryKey: ["counts"],
+    queryFn: () => api.getCounts({}),
+    staleTime: Infinity,
+  });
 
   const profile = {
     name: name.trim(),
@@ -81,7 +87,7 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
         <div className="mt-6">
           <p className="mb-2 text-xs font-semibold uppercase tracking-wide" style={{ color: "var(--dim)" }}>Your rooms & solo worlds</p>
           <div className="space-y-2">
-            {rooms.map((r) => (
+            {rooms.slice(0, roomsShown).map((r) => (
               <div key={r.code + r.playerId} className="flex items-center gap-2 rounded-2xl p-3" style={{ background: "var(--surface)", border: "1px solid var(--border)" }}>
                 <div className="flex-1">
                   <p className="text-sm font-semibold">{r.name || "Operator"} <span className="font-mono text-xs" style={{ color: "var(--dim)" }}>· {r.code}</span></p>
@@ -94,6 +100,13 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
               </div>
             ))}
           </div>
+          {rooms.length > roomsShown && (
+            <button type="button" className="mt-2 w-full rounded-xl px-3 py-2 text-sm font-semibold"
+              style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
+              onClick={() => setRoomsShown((n) => n + 3)}>
+              Show more rooms ({rooms.length - roomsShown} more)
+            </button>
+          )}
         </div>
       )}
 
@@ -143,7 +156,7 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
         </div>
         <div>
           <label className={labelCls} htmlFor="op-bank" style={{ color: "var(--dim)" }}>Bank</label>
-          <select id="op-bank" aria-label="Bank" className={inputCls} style={inputStyle} value={bankId} onChange={(e) => setBankId(e.target.value)}>
+          <select id="op-bank" aria-label="Bank" className={inputCls} style={inputStyle} value={bankId} onChange={(e) => setBankId(e.target.value as typeof bankId)}>
             {BANKS.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
           </select>
           <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>{BANKS.find((b) => b.id === bankId)?.perk}</p>
@@ -180,7 +193,7 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
           <summary className="cursor-pointer text-sm" style={{ color: "var(--accent)" }}>Import a single-player save (KEVIN1 code)</summary>
           <textarea aria-label="KEVIN1 import code" className={`${inputCls} mt-2`} style={{ ...inputStyle, minHeight: 64, fontFamily: "ui-monospace, monospace", fontSize: 12 }}
             {...FIELDS.createRoom.importCode}
-            value={importCode} onChange={(e) => setImportCode(e.target.value)} placeholder="Paste a KEVIN1.… code from the single-player edition to seed your name, bank, hometown, balance and tier" />
+            value={importCode} onChange={(e) => setImportCode(e.target.value)} placeholder="Paste a KEVIN1.… code from the single-player edition to seed your name, bank, hometown, balance, and tier" />
         </details>
       </div>
 
@@ -198,7 +211,7 @@ export function Lobby({ onSession, onBack }: { onSession: (s: Session) => void; 
         First time with a new operator name? A $1,000 first-timer bonus lands with your first room — once per operator, ever.
       </p>
       <p className="mt-2 text-center text-xs" style={{ color: "var(--dim)" }}>
-        {PERSONA_COUNT} personas · {DIALOGUE_LINES.toLocaleString()} lines of dialogue · the full single-player depth, wired for four.
+        {countsQ.data ? `${countsQ.data.personas} personas · ${countsQ.data.lines.toLocaleString()} lines of dialogue · ` : ""}the full single-player depth, wired for four.
       </p>
     </div>
   );

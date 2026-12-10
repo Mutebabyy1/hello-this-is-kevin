@@ -1,8 +1,8 @@
 import { useState } from "react";
 import {
-  Building2, Contact, Gauge, Globe2, Hash, Landmark, Lock, MessageSquare,
-  Newspaper, Phone as PhoneIcon, Settings as SettingsIcon, ShoppingBag,
-  TrendingUp, Trophy, Users, X,
+Building2, Contact, Gauge, Globe2, Hash, Landmark, Lock, MessageSquare,
+Newspaper, Phone as PhoneIcon, Settings as SettingsIcon, ShoppingBag,
+TrendingUp, Trophy, Users, X,
 } from "lucide-react";
 
 // The optional tutorial (MP-1.2.0). Seven steps, in the spec's order. It is
@@ -32,14 +32,14 @@ const STEPS: Step[] = [
     spot: "Home screen — every app below is real and tappable",
     body: [
       "Everything lives in this phone. The grid below is your actual home screen — each app does one job, and the tutorial's next steps walk the important ones.",
-      "Swipe sideways on the home screen for the rest: Markets, Offshore, Basement, Stats, My Numbers, Plaques, Store and Settings live on the later pages.",
+      "Swipe sideways on the home screen for the rest: Offshore, Basement, Stats, My Numbers, Plaques, Store and Settings live on the next page, and the App Library (the gold dot) lists everything in one place.",
     ],
   },
   {
     title: "Working a call",
-    spot: "Leads app → pick a mark → Phone app → work the script",
+    spot: "Phone app → pick a mark from the queue → work the script",
     body: [
-      "Leads holds your queue of marks — each with a hint about who they are and what they might pay. Pick one, and the Phone app puts you on the call.",
+      "The Phone app holds your queue of marks — each with a hint about who they are and what they might pay. Pick one to dial. The Leads app is the bigger game: corporate marks, your regulars, and the shared blacklist.",
       "A call is a conversation with a meter: pick lines to build TRUST and keep SUSPICION down. Cross the trust line and the mark pays. Let suspicion boil over and they hang up — or worse, they were a sting, or the journalist writing the exposé.",
     ],
   },
@@ -48,7 +48,7 @@ const STEPS: Step[] = [
     spot: "Bank app — and the fee board below is the real one",
     body: [
       "Closed calls pay into your Bank balance. Moving money is where the game takes its cut — these are the actual rates, printed once so nobody can say they weren't:",
-      "Laundry chain: 5% · Player wire: 1% · Panama offshore: 2.5% · Cash App: free. Markets lets you grow it (or lose it), Offshore lets you park it where subpoenas swim slower.",
+      "Laundry chain: 5% · Player wire: 1% · Panama offshore: 2.5% · Cash App: free. The Markets app lets you grow it (or lose it); the Offshore app lets you park it where subpoenas swim slower.",
     ],
   },
   {
@@ -63,7 +63,7 @@ const STEPS: Step[] = [
     title: "The floor",
     spot: "Floor app — your coworkers, rivals and Sal himself",
     body: [
-      "You don't work alone. Sixteen rivals share the floor: they earn, scheme, snitch and race you up the plaque wall. Messages is where the group chat, Sal, your Mom and every coworker actually talk back.",
+      "You don't work alone. Seventeen coworkers share the floor: they earn, scheme, snitch and race you up the plaque wall. Messages is where the group chat, Sal, your Mom, and every coworker actually talk back.",
       "Sal posts a quota every day and judges it at rollover. The quota law is printed side by side and never changes: quotas climb 10% a tier, payouts climb 15%. Hit quota, climb tiers, unlock bigger game.",
     ],
   },
@@ -77,25 +77,27 @@ const STEPS: Step[] = [
   },
 ];
 
+// The phone's actual first home page, in its real order (Phone.tsx CORE),
+// then the real second page (EXTRA) — the tutorial points at the true grid.
 const APP_GRID = [
   { name: "Phone", icon: PhoneIcon, color: "#22c55e", note: "Live calls" },
   { name: "Messages", icon: MessageSquare, color: "#3b82f6", note: "Chat that answers" },
   { name: "Bank", icon: Landmark, color: "#0ea5e9", note: "Your money" },
-  { name: "Leads", icon: Contact, color: "#14b8a6", note: "Your marks" },
+  { name: "Markets", icon: TrendingUp, color: "#a855f7", note: "Grow it or lose it" },
   { name: "News", icon: Newspaper, color: "#eab308", note: "The wire" },
   { name: "Floor", icon: Users, color: "#f97316", note: "Rivals & crews" },
-  { name: "Store", icon: ShoppingBag, color: "#ec4899", note: "Gear & upgrades" },
-  { name: "Settings", icon: SettingsIcon, color: "#a1a1aa", note: "Room & help" },
+  { name: "Leads", icon: Contact, color: "#14b8a6", note: "Your marks" },
+  { name: "Empire", icon: Building2, color: "#eab308", note: "Your own center" },
 ];
 
 const EXTRA_APPS = [
-  { name: "Markets", icon: TrendingUp, color: "#a855f7" },
   { name: "Offshore", icon: Globe2, color: "#06b6d4" },
   { name: "Basement", icon: Lock, color: "#71717a" },
-  { name: "Empire", icon: Building2, color: "#eab308" },
   { name: "Stats", icon: Gauge, color: "#34d399" },
   { name: "My Numbers", icon: Hash, color: "#94a3b8" },
   { name: "Plaques", icon: Trophy, color: "#f59e0b" },
+  { name: "Store", icon: ShoppingBag, color: "#ec4899" },
+  { name: "Settings", icon: SettingsIcon, color: "#a1a1aa" },
 ];
 
 export function Tutorial({ onExit, onFinish }: {
@@ -135,7 +137,7 @@ export function Tutorial({ onExit, onFinish }: {
             <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>The bundle pays once per operator — replaying the tutorial is always allowed, it just pays in knowledge after the first run.</p>
           </div>
           <button type="button" className="mt-6 w-full rounded-2xl px-4 py-3 text-base font-bold"
-            style={{ background: "var(--accent)", color: "#06251b" }} onClick={onExit}>
+            style={{ background: "var(--accent)", color: "var(--on-accent)" }} onClick={onExit}>
             Back to the menu
           </button>
         </div>
@@ -182,13 +184,13 @@ export function Tutorial({ onExit, onFinish }: {
             {last ? (
               <button type="button" disabled={finishing}
                 className="flex-1 rounded-2xl px-4 py-3 text-base font-bold disabled:opacity-40"
-                style={{ background: "var(--accent)", color: "#06251b" }} onClick={() => void finish()}>
+                style={{ background: "var(--accent)", color: "var(--on-accent)" }} onClick={() => void finish()}>
                 {finishing ? "Clocking you in…" : "Finish — claim the starter bundle"}
               </button>
             ) : (
               <button type="button"
                 className="flex-1 rounded-2xl px-4 py-3 text-base font-bold"
-                style={{ background: "var(--accent)", color: "#06251b" }} onClick={() => setStep((v) => Math.min(STEPS.length - 1, v + 1))}>
+                style={{ background: "var(--accent)", color: "var(--on-accent)" }} onClick={() => setStep((v) => Math.min(STEPS.length - 1, v + 1))}>
                 Next
               </button>
             )}
