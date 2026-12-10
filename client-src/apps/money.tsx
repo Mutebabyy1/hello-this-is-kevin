@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { ActBtn, Card, Meter, SectionTitle, fmt, fmtPrice, fmtQty, useGame } from "../ui";
+import { ActBtn, Card, Meter, SearchBox, SectionTitle, ShowMore, SubNav, fmt, fmtPrice, fmtQty, useGame, useSubView } from "../ui";
 import type { MarketAsset } from "../snap";
 
 function SparkSvg({ pts, up }: { pts: string; up: boolean }) {
@@ -75,11 +75,20 @@ export function BankApp() {
   const [loanTo, setLoanTo] = useState(others[0]?.id ?? 0);
   const [loanAmt, setLoanAmt] = useState("");
   const [loanDays, setLoanDays] = useState("3");
+  const [view, setView] = useSubView("bank", "overview", ["overview", "send", "loans"] as const);
   const offshoreTotal = me.offshore.caymans + me.offshore.panama + me.offshore.dubai + (me.offshore.okafor ?? 0);
-  const portfolioValue = Object.entries(me.portfolio).reduce((s, [sym, pos]) => s + pos.qty * (snap.world.market[sym]?.price ?? 0), 0);
+  const portfolioValue = Object.entries(me.portfolio).reduce((s, [sym, pos]) => s + pos.qty * (snap.world.market[sym]?.price ?? 0), 0)
+    + Object.entries(me.shorts).reduce((s, [sym, sh]) => s + sh.margin + (sh.entry - (snap.world.market[sym]?.price ?? sh.entry)) * sh.qty, 0);
 
   return (
     <div>
+      <SubNav label="Bank sections" value={view} onChange={setView}
+        options={[
+          { id: "overview", label: "🏦 Overview" },
+          { id: "send", label: "💸 Send money" },
+          { id: "loans", label: "🤝 Loans", badge: me.loans.length },
+        ]} />
+      {view === "overview" && (
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>{snap.meta.banks.find((b) => b.id === me.profile.bankId)?.name} — {snap.meta.banks.find((b) => b.id === me.profile.bankId)?.perk}</p>
         <p className="mt-1 font-mono text-3xl font-bold">{fmt(me.balance)}</p>
@@ -89,18 +98,22 @@ export function BankApp() {
           <div>Net worth<br /><span className="font-mono text-sm" style={{ color: "var(--accent)" }}>{fmt(snap.me.netWorth)}</span></div>
         </div>
         {me.status === "fugitive" && <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>Account frozen — the feds flagged it the hour you ran. Offshore still answers.</p>}
+        <p className="mt-3 text-xs" style={{ color: "var(--dim)" }}>
+          Moving money: bank wire 1% · Cash App free · laundry 5% · Panama offshore 2.5%. Send money and Loans live in the groups above.
+        </p>
       </Card>
-
+      )}
+      {view === "send" && (<>
       <SectionTitle>Send money to an operator</SectionTitle>
       <Card>
-        <p className="text-xs" style={{ color: "var(--dim)" }}>Bank transfers are visible and cheap. Laundry transfers cost 5% and raise eyebrows — but they're how bribes and bail really move.</p>
+        <p className="text-xs" style={{ color: "var(--dim)" }}>Bank wires cost 1% (Cash App is free) and leave a clean trail. Laundry transfers cost 5% and raise eyebrows — but they're how bribes and bail really move.</p>
         <div className="mt-2 grid grid-cols-2 gap-2">
           <select aria-label="Transfer recipient" className="rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={toId} onChange={(e) => setToId(Number(e.target.value))}>
             {others.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
           <select aria-label="Transfer route" className="rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={via} onChange={(e) => setVia(e.target.value)}>
-            <option value="bank">Bank wire</option>
-            <option value="laundry">Through the laundry</option>
+            <option value="bank">{me.profile.bankId === "cashapp" ? "Cash App (free)" : "Bank wire (1%)"}</option>
+            <option value="laundry">Through the laundry (5%)</option>
           </select>
         </div>
         {(() => {
@@ -109,7 +122,8 @@ export function BankApp() {
           // number the balance covers). Dimmed and inert otherwise — in a
           // solo room, with an empty field, with a bad amount, in any state.
           const amt = Number(amount);
-          const canSend = others.length > 0 && toId > 0 && amount.trim() !== "" && Number.isFinite(amt) && amt >= 1 && amt <= me.balance;
+          const fee = via === "laundry" ? Math.round(amt * 0.05) : me.profile.bankId === "cashapp" ? 0 : Math.round(amt * 0.01);
+          const canSend = others.length > 0 && toId > 0 && amount.trim() !== "" && Number.isInteger(amt) && amt >= 1 && amt + fee <= me.balance;
           return (
             <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (canSend) { void act("transfer", { toId, amount: amt, via }); setAmount(""); } }}>
               <input aria-label="Transfer amount" type="number" min={1} className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Amount" />
@@ -119,7 +133,8 @@ export function BankApp() {
         })()}
         {others.length === 0 && <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>Solo room — transfers unlock when partners join.</p>}
       </Card>
-
+      </>)}
+      {view === "loans" && (<>
       <SectionTitle>Loans — written terms</SectionTitle>
       <div className="space-y-2">
         {me.loans.map((l) => (
@@ -140,7 +155,11 @@ export function BankApp() {
             </button>
           </Card>
         )}
+        {me.loans.length === 0 && others.length === 0 && (
+          <Card><p className="text-sm" style={{ color: "var(--dim)" }}>No loans, and nobody to lend to — solo room. Loans unlock when partners join.</p></Card>
+        )}
       </div>
+      </>)}
     </div>
   );
 }
@@ -150,9 +169,13 @@ export function OffshoreApp() {
   const me = snap.me.state;
   const [jur, setJur] = useState("panama");
   const [amount, setAmount] = useState("");
+  const [view, setView] = useSubView("offshore", "accounts", ["accounts", "chain"] as const);
   const info = snap.meta.jurisdictions[jur]!;
   return (
     <div>
+      <SubNav label="Offshore sections" value={view} onChange={setView}
+        options={[{ id: "accounts", label: "🌍 Accounts & moves" }, { id: "chain", label: "🧺 Laundry chain" }]} />
+      {view === "accounts" && (<>
       <Card>
         <p className="text-sm">Offshore money <b>survives seizures</b> — the feds can't take what they can't reach. But moving it has fees and scrutiny, and the task force watches the <b>day's total movement</b>, not the pieces. Slicing $5,000 into little hops still reads as $5,000.</p>
         <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>Moved today: <span className="font-mono" style={{ color: me.movedToday > 5000 ? "var(--red)" : "var(--text)" }}>{fmt(me.movedDay === snap.world.day ? me.movedToday : 0)}</span> · over $5,000 in a day trips the structuring flag</p>
@@ -176,15 +199,17 @@ export function OffshoreApp() {
       </form>
       <div className="mt-2 flex gap-2">
         <ActBtn kind="offshoreMove" args={{ jurisdiction: jur, amount: 500, dir: "in" }} color="var(--surface2)">Bring $500 back</ActBtn>
-        <ActBtn kind="offshoreMove" args={{ jurisdiction: jur, amount: 100000000, dir: "in" }} color="var(--surface2)">Bring it all back</ActBtn>
+        <ActBtn kind="offshoreMove" args={{ jurisdiction: jur, amount: Math.floor(me.offshore[jur as keyof typeof me.offshore] ?? 0), dir: "in" }} color="var(--surface2)">Bring it all back</ActBtn>
       </div>
       <p className="mt-3 text-xs" style={{ color: "var(--dim)" }}>Route planner: Panama is cheap but lands next morning; Dubai is pricey, slow, and quiet; the Caymans sit between. Okafor Private Banking is cheapest and instant — ask yourself why a bank would be both. Every hop is a risk decision.</p>
       {me.pendingOffshore.length > 0 && (
         <Card style={{ marginTop: 12, borderColor: "var(--amber)" }}>
           <p className="text-sm font-semibold">⏳ In the pipe</p>
-          {me.pendingOffshore.map((p, i) => <p key={i} className="text-sm" style={{ color: "var(--dim)" }}>{fmt(p.amount)} → {p.jur === "panama" ? "Panama" : p.jur} · lands Day {p.landDay}</p>)}
+          {me.pendingOffshore.map((p, i) => <p key={i} className="text-sm" style={{ color: "var(--dim)" }}>{fmt(p.amount)} → {snap.meta.jurisdictions[p.jur]?.name ?? p.jur} · lands Day {p.landDay}</p>)}
         </Card>
       )}
+      </>)}
+      {view === "chain" && (<>
       <SectionTitle>Laundry chain — one tap, three hops</SectionTitle>
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>Bank → KVN → Caymans in one motion. Each hop takes its fee and leaves its own paper trail; the chain is convenient, not invisible.</p>
@@ -193,6 +218,7 @@ export function OffshoreApp() {
           <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }}>Run chain</button>
         </form>
       </Card>
+      </>)}
     </div>
   );
 }
@@ -210,21 +236,52 @@ export function MarketsApp() {
   const [coinName, setCoinName] = useState("");
   const [coinSym, setCoinSym] = useState("");
   const [coinSeed, setCoinSeed] = useState("");
+  const [view, setView] = useSubView("markets", "board", ["board", "trade", "coin"] as const);
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<"all" | "stock" | "crypto" | "mine">("all");
+  const [assetCap, setAssetCap] = useState(10);
   const assets = Object.values(snap.world.market);
-  const selectAsset = useCallback((sym: string) => setSel(sym), []);
+  const visibleAssets = assets.filter((a) => {
+    const needle = query.trim().toLowerCase();
+    if (needle && !`${a.sym} ${a.name}`.toLowerCase().includes(needle)) return false;
+    if (kindFilter === "stock") return a.kind === "stock";
+    if (kindFilter === "crypto") return a.kind === "crypto";
+    if (kindFilter === "mine") return (me.portfolio[a.sym]?.qty ?? 0) > 0 || a.ownerId === snap.me.id;
+    return true;
+  });
+  const selectAsset = useCallback((sym: string) => { setSel(sym); setView("trade"); }, [setView]);
   const asset: MarketAsset | undefined = snap.world.market[sel] ?? assets[0];
   const myCoin = me.coinSym ? snap.world.market[me.coinSym] : null;
 
   return (
     <div>
+      <SubNav label="Markets sections" value={view} onChange={setView}
+        options={[
+          { id: "board", label: "📈 Board" },
+          { id: "trade", label: `💱 Trade ${asset?.sym ?? ""}`.trim() },
+          { id: "coin", label: "🪙 Your coin" },
+        ]} />
+      {view === "board" && (<>
       <p className="text-xs" style={{ color: "var(--dim)" }}>One market for the whole room — the price you see is the price your partners see. Stocks keep market hours (9:30–4:00, frozen on weekends); crypto trades all night and gaps while you sleep.</p>
       {(() => {
         const minute = snap.world.clockMin % 720;
         const stocksOpen = !snap.world.weekend && minute >= 30 && minute <= 420;
         return <p className="mt-1 text-xs font-semibold" style={{ color: stocksOpen ? "var(--accent)" : "var(--amber)" }}>{stocksOpen ? "🟢 Stock market OPEN" : "🌙 Stock market CLOSED — orders rest, crypto still trades"} · Earnings this season: {snap.meta.corps.map((c) => { const ed = snap.world.corps[c.id]?.earningsDay ?? 99; return ed >= 90 ? null : `${c.stockSym} on season day ${ed}`; }).filter(Boolean).join(" · ") || "none left"}</p>;
       })()}
-      <div className="mt-2 space-y-1.5">
-        {assets.map((a) => {
+      <div className="mt-3">
+        <SearchBox label="Search markets" value={query}
+          onChange={(v) => { setQuery(v); setAssetCap(10); }} placeholder="Search by ticker or name…" />
+      </div>
+      <div className="mb-2 flex flex-wrap gap-1.5" role="group" aria-label="Market filter">
+        {([["all", "All"], ["stock", "Stocks"], ["crypto", "Crypto"], ["mine", "Mine"]] as const).map(([k, label]) => (
+          <button key={k} type="button" aria-pressed={kindFilter === k}
+            className="rounded-full px-3 py-1.5 text-xs font-semibold"
+            style={{ background: kindFilter === k ? "var(--accent-dim)" : "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
+            onClick={() => { setKindFilter(k); setAssetCap(10); }}>{label}</button>
+        ))}
+      </div>
+      <div className="space-y-1.5">
+        {visibleAssets.slice(0, assetCap).map((a) => {
           const pos = me.portfolio[a.sym];
           return (
             <AssetRow key={a.sym} sym={a.sym} name={a.name} kind={a.kind} ownerId={a.ownerId} meId={snap.me.id}
@@ -232,8 +289,17 @@ export function MarketsApp() {
               posQty={pos?.qty} posAvg={pos?.avg} selected={sel === a.sym} onSelect={selectAsset} />
           );
         })}
+        {visibleAssets.length === 0 && (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            {kindFilter === "mine" && !query.trim() ? "You don't hold anything yet — buy from the Trade group." : `Nothing on the board matches "${query.trim()}".`}
+          </p>
+        )}
       </div>
-
+      <ShowMore shown={Math.min(assetCap, visibleAssets.length)} total={visibleAssets.length} noun="assets"
+        onMore={() => setAssetCap((n) => n + 10)} />
+      <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>Tap an asset to trade it.</p>
+      </>)}
+      {view === "trade" && (<>
       {asset && (
         <Card style={{ marginTop: 12 }}>
           <p className="font-semibold">{asset.name} ({asset.sym})</p>
@@ -273,6 +339,8 @@ export function MarketsApp() {
         </Card>
       )}
 
+      </>)}
+      {view === "coin" && (<>
       <SectionTitle>Coin launchpad</SectionTitle>
       {!me.coinSym ? (
         <Card>
@@ -307,6 +375,7 @@ export function MarketsApp() {
           </div>
         </Card>
       ) : null}
+      </>)}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Send } from "lucide-react";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
-import { Card, useGame } from "../ui";
+import { Card, SearchBox, ShowMore, SubNav, plural, useGame, useSubView } from "../ui";
 import type { Actions } from "../../../server/src/actions";
 import type { ChatMsg } from "../snap";
 
@@ -9,7 +9,7 @@ const FIELDS = actionFields<typeof Actions>();
 
 const REACTIONS = ["🔥", "😂", "👀", "💰", "🐀", "❤️"];
 
-interface ThreadDef { key: string; name: string; sub: string }
+interface ThreadDef { key: string; name: string; sub: string; group: "core" | "operators" | "coworkers" }
 
 // Thread-list row, memoized on VALUES: the list re-renders on every 2.5s
 // poll, but a row whose last message hasn't changed must not repaint.
@@ -19,7 +19,7 @@ const ThreadRow = memo(function ThreadRow(props: { threadKey: string; name: stri
       <Card style={{ contain: "layout paint" }}>
         <div className="flex items-baseline justify-between gap-2">
           <p className="font-semibold">{props.name}</p>
-          <span className="text-[11px]" style={{ color: "var(--dim)" }}>{props.count} msgs</span>
+          <span className="text-[11px]" style={{ color: "var(--dim)" }}>{props.count} {plural(props.count, "message", "messages")}</span>
         </div>
         <p className="truncate text-sm" style={{ color: "var(--dim)" }}>{props.preview}</p>
       </Card>
@@ -92,28 +92,33 @@ export function MessagesApp() {
   const meId = snap.me.id;
   const [open, setOpen] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [view, setView] = useSubView("messages", "core", ["core", "operators", "coworkers"] as const);
+  const [threadQuery, setThreadQuery] = useState("");
+  const [threadCap, setThreadCap] = useState(8);
+  const [msgQuery, setMsgQuery] = useState("");
+  const [msgShown, setMsgShown] = useState(30);
   const [reactFor, setReactFor] = useState<number | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const lastLen = useRef(0);
-  const openThread = useCallback((key: string) => setOpen(key), []);
+  const openThread = useCallback((key: string) => { setOpen(key); setMsgQuery(""); setMsgShown(30); }, []);
   const toggleReact = useCallback((id: number) => setReactFor((prev) => (prev === id ? null : id)), []);
   const doReact = useCallback((id: number, emoji: string) => { void reactMessage(id, emoji); setReactFor(null); }, [reactMessage]);
 
   const threads = useMemo<ThreadDef[]>(() => {
     const list: ThreadDef[] = [
-      { key: "group", name: "Floor Group Chat", sub: "All four operators + Sal" },
-      { key: `sal:${meId}`, name: "Salvatore 'Sal' Romano", sub: "The boss. Mind the quota law." },
-      { key: `mom:${meId}`, name: "Mom", sub: "She worries. Texting her back lowers stress." },
+      { key: "group", name: "Floor Group Chat", sub: "All four operators + Sal", group: "core" },
+      { key: `sal:${meId}`, name: "Salvatore 'Sal' Romano", sub: "The boss. Mind the quota law.", group: "core" },
+      { key: `mom:${meId}`, name: "Mom", sub: "She worries. Texting her back lowers stress.", group: "core" },
     ];
     for (const p of snap.players) {
       if (p.id === meId) continue;
-      list.push({ key: `dm:${Math.min(meId, p.id)}:${Math.max(meId, p.id)}`, name: p.name, sub: `Operator · Tier ${p.tier} · ${p.status}` });
+      list.push({ key: `dm:${Math.min(meId, p.id)}:${Math.max(meId, p.id)}`, name: p.name, sub: `Operator · Tier ${p.tier} · ${p.status}`, group: "operators" });
     }
     for (const c of snap.meta.coworkers) {
-      list.push({ key: `npc:${meId}:${c.id}`, name: c.name, sub: `${c.trait}` });
+      list.push({ key: `npc:${meId}:${c.id}`, name: c.name, sub: `${c.trait}`, group: "coworkers" });
     }
-    list.push({ key: `sys:${meId}`, name: "Notices", sub: "Margin Desk, Parole Desk, burners" });
-    if (snap.me.isHost) list.push({ key: `bug:${meId}`, name: "Bug Reports", sub: "Tester reports sent to the host" });
+    list.push({ key: `sys:${meId}`, name: "Notices", sub: "Margin Desk, Parole Desk, burners", group: "core" });
+    if (snap.me.isHost) list.push({ key: `bug:${meId}`, name: "Bug Reports", sub: "Tester reports sent to the host", group: "core" });
     return list;
   }, [snap, meId]);
 
@@ -133,9 +138,35 @@ export function MessagesApp() {
   }, [open, byThread]);
 
   if (!open) {
+    const needle = threadQuery.trim().toLowerCase();
+    const visible = threads.filter((t) => {
+      if (needle) {
+        const last = (byThread.get(t.key) ?? []).slice(-1)[0];
+        return `${t.name} ${t.sub} ${last?.body ?? ""}`.toLowerCase().includes(needle);
+      }
+      return t.group === view;
+    });
     return (
-      <div className="space-y-2">
-        {threads.map((t) => {
+      <div>
+        <SearchBox label="Search conversations" value={threadQuery}
+          onChange={(v) => { setThreadQuery(v); setThreadCap(8); }} placeholder="Search conversations…" />
+        {!needle && (
+          <SubNav label="Message groups" value={view} onChange={setView}
+            options={[
+              { id: "core", label: "⭐ Core" },
+              { id: "operators", label: "🧑 Operators", badge: threads.filter((t) => t.group === "operators").length },
+              { id: "coworkers", label: "🧑‍🤝‍🧑 Coworkers", badge: threads.filter((t) => t.group === "coworkers").length },
+            ]} />
+        )}
+        {visible.length === 0 && (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            {needle ? `No conversations match "${threadQuery.trim()}".`
+              : view === "operators" ? "Solo room — operator DMs appear when partners join."
+              : "Nothing here yet."}
+          </p>
+        )}
+        <div className="space-y-2">
+        {visible.slice(0, threadCap).map((t) => {
           const msgs = byThread.get(t.key) ?? [];
           const last = msgs[msgs.length - 1];
           const isSys = t.key.startsWith("sys:");
@@ -153,24 +184,49 @@ export function MessagesApp() {
               preview={last ? `${last.senderName}: ${last.body}` : t.sub} onOpen={openThread} />
           );
         })}
+        </div>
+        <ShowMore shown={Math.min(threadCap, visible.length)} total={visible.length} noun="conversations"
+          onMore={() => setThreadCap((n) => n + 8)} />
       </div>
     );
   }
 
   const def = threads.find((t) => t.key === open);
-  const msgs = byThread.get(open) ?? [];
+  const allMsgs = byThread.get(open) ?? [];
+  const msgNeedle = msgQuery.trim().toLowerCase();
+  const matched = msgNeedle
+    ? allMsgs.filter((m) => `${m.senderName} ${m.body}`.toLowerCase().includes(msgNeedle))
+    : allMsgs;
+  const msgs = matched.slice(-msgShown);
   return (
     <div>
       <button type="button" className="mb-2 text-sm" style={{ color: "var(--accent)" }} onClick={() => setOpen(null)}>← All threads</button>
       <p className="font-semibold">{def?.name}</p>
       <p className="text-xs" style={{ color: "var(--dim)" }}>{def?.sub} · Free-text to NPCs is judged and remembered, same as calls.</p>
+      {allMsgs.length > 8 && (
+        <div className="mt-3">
+          <SearchBox label="Search this conversation" value={msgQuery}
+            onChange={(v) => { setMsgQuery(v); setMsgShown(30); }} placeholder="Search this conversation…" />
+        </div>
+      )}
+      {matched.length > msgs.length && (
+        <button type="button" className="mt-3 w-full rounded-xl px-3 py-2 text-sm font-semibold"
+          style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }}
+          onClick={() => setMsgShown((n) => n + 30)}>
+          Show earlier messages ({matched.length - msgs.length} more)
+        </button>
+      )}
       <div className="mt-3 space-y-2">
         {msgs.map((m) => (
           <ChatBubble key={m.id} id={m.id} senderName={m.senderName} body={m.body} mine={m.senderId === meId}
             reactionsKey={JSON.stringify(m.reactions)} showReactions={reactFor === m.id}
             onToggle={toggleReact} onReact={doReact} />
         ))}
-        {msgs.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>Nothing here yet. Say the first thing.</p>}
+        {msgs.length === 0 && (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            {msgNeedle ? `No messages match "${msgQuery.trim()}".` : "Nothing here yet. Say the first thing."}
+          </p>
+        )}
       </div>
       <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (draft.trim()) { void sendChat(open, draft.trim()); setDraft(""); } }}>
         <input aria-label="Message text" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }}

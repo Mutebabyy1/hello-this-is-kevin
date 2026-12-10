@@ -1,6 +1,6 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { ActBtn, Card, Meter, SectionTitle, fmt, useGame } from "../ui";
-import { CENTER_PIECES, CENTER_STAGE_COSTS, RINGTONES, SKILL_DEFS, UPGRADE_DEFS, UTIL_APPS } from "../../../server/src/content";
+import { ActBtn, Card, Meter, SearchBox, SectionTitle, ShowMore, SubNav, fmt, plural, useGame, useSubView } from "../ui";
+import { CENTER_PIECES, CENTER_STAGE_COSTS, RINGTONES, SKILL_DEFS, UPGRADE_DEFS, UTIL_APPS } from "../../../server/src/defs";
 
 const WIRE_REACTIONS = ["🔥", "👀", "💰", "🐀", "😂"];
 
@@ -37,12 +37,17 @@ const NewsCard = memo(function NewsCard(props: {
 
 export function NewsApp() {
   const { snap, reactEvent } = useGame();
+  const [view, setView] = useSubView("news", "wire", ["wire", "wanted", "plans"] as const);
   const [filter, setFilter] = useState("all");
+  const [query, setQuery] = useState("");
+  const [cap, setCap] = useState(10);
   const [reactFor, setReactFor] = useState<number | null>(null);
   const toggleReact = useCallback((id: number) => setReactFor((prev) => (prev === id ? null : id)), []);
   const doReact = useCallback((id: number, emoji: string) => { void reactEvent(id, emoji); setReactFor(null); }, [reactEvent]);
   const town = snap.me.state.profile.hometown;
+  const needle = query.trim().toLowerCase();
   const items = snap.news.filter((n) => {
+    if (needle && !n.text.toLowerCase().includes(needle)) return false;
     if (filter === "captures") return n.text.includes("CAPTURED") || n.text.includes("PLEA") || n.text.includes("RAID") || n.text.includes("FUGITIVE") || n.text.includes("BAILED") || n.text.includes("RELEASED") || n.text.includes("APPEAL");
     if (filter === "markets") return n.text.includes("COIN") || n.text.includes("RUG") || n.text.includes("BREACH") || n.text.includes("stock");
     if (filter === "room") return n.kind === "system";
@@ -50,12 +55,19 @@ export function NewsApp() {
   });
   return (
     <div>
+      <SubNav label="News sections" value={view} onChange={setView}
+        options={[
+          { id: "wire", label: "📰 The wire", badge: snap.news.length },
+          { id: "wanted", label: "🚨 Most Wanted" },
+          { id: "plans", label: "📌 Plans Board", badge: snap.world.plans.length },
+        ]} />
+      {view === "wanted" && (<>
       <Card>
         <p className="text-sm font-semibold">📰 The {town.split(",")[0]} Gazette — World Wire · Crime Watch · Case Board</p>
         <div className="mt-2 space-y-2">
           <Meter label="Shared task-force pressure" value={snap.world.fedPressure} color="var(--red)" />
           <Meter label="Floor reputation" value={snap.world.floorRep} color="var(--amber)" />
-          <Meter label="Exposé meter (Dana Reyes)" value={snap.world.journalist} color="#a855f7" />
+          <Meter label="Exposé meter (June Park)" value={snap.world.journalist} color="#a855f7" />
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>One wire for all four operators: your rug pull is their breaking news, their capture is your case bleed — every persona in town gets warier after a capture prints.</p>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>The federal file is run by <b style={{ color: "var(--text)" }}>{snap.world.agentName}</b> — Operation Dead Air. Agents rotate when the case goes quiet too long; a greener agent is not a safer one.</p>
@@ -72,22 +84,34 @@ export function NewsApp() {
         </ol>
         <p className="mt-1 text-[11px]" style={{ color: "var(--dim)" }}>The poster in the post office is just this list with worse lighting.</p>
       </Card>
-      <div className="mt-3 flex gap-2">
+      </>)}
+      {view === "wire" && (<>
+      <SearchBox label="Search the news wire" value={query}
+        onChange={(v) => { setQuery(v); setCap(10); }} placeholder="Search the wire…" />
+      <div className="flex flex-wrap gap-2">
         {([["all", "All wires"], ["captures", "Crime Watch"], ["markets", "Markets"], ["room", "Room system"]] as [string, string][]).map(([k, label]) => (
-          <button key={k} type="button" className="rounded-full px-3 py-1.5 text-xs font-semibold" style={{ background: filter === k ? "var(--accent-dim)" : "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }} onClick={() => setFilter(k)}>{label}</button>
+          <button key={k} type="button" aria-pressed={filter === k} className="rounded-full px-3 py-1.5 text-xs font-semibold" style={{ background: filter === k ? "var(--accent-dim)" : "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }} onClick={() => { setFilter(k); setCap(10); }}>{label}</button>
         ))}
       </div>
       <div className="mt-3 space-y-2">
-        {items.map((n) => (
+        {items.slice(0, cap).map((n) => (
           <NewsCard key={n.id} id={n.id} label={n.label} text={n.text}
             reactionsKey={JSON.stringify(n.data.reactions ?? {})} showReactions={reactFor === n.id}
             onToggle={toggleReact} onReact={doReact} />
         ))}
-        {items.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>Quiet wire. Somebody go do something newsworthy.</p>}
+        {items.length === 0 && (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>
+            {needle ? `Nothing on the wire matches "${query.trim()}".` : "Quiet wire. Somebody go do something newsworthy."}
+          </p>
+        )}
       </div>
-
+      <ShowMore shown={Math.min(cap, items.length)} total={items.length} noun="stories"
+        onMore={() => setCap((n) => n + 10)} />
+      </>)}
+      {view === "plans" && (<>
       <SectionTitle>Plans Board — the room's schemes</SectionTitle>
       <PlansBoard />
+      </>)}
     </div>
   );
 }
@@ -95,19 +119,22 @@ export function NewsApp() {
 export function PlansBoard() {
   const { snap, act } = useGame();
   const [text, setText] = useState("");
+  const [cap, setCap] = useState(10);
   return (
     <Card>
       {snap.world.plans.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>No schemes pinned yet. "Friday: we hit NorthStar" goes here.</p>}
       <ul className="space-y-1.5">
-        {snap.world.plans.map((p) => (
+        {snap.world.plans.slice(0, cap).map((p) => (
           <li key={p.id} className="flex items-start justify-between gap-2 text-sm">
             <span>📌 {p.text} <span style={{ color: "var(--dim)" }}>— {p.author}, Day {p.day}</span></span>
             <button type="button" aria-label="Remove plan" style={{ color: "var(--red)" }} onClick={() => void act("planDelete", { id: p.id })}>✕</button>
           </li>
         ))}
       </ul>
+      <ShowMore shown={Math.min(cap, snap.world.plans.length)} total={snap.world.plans.length} noun="plans"
+        onMore={() => setCap((n) => n + 10)} />
       <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (text.trim()) { void act("planAdd", { text }); setText(""); } }}>
-        <input aria-label="New plan" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={text} onChange={(e) => setText(e.target.value)} placeholder="Pin a scheme for the room…" maxLength={200} />
+        <input aria-label="New plan" className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={text} onChange={(e) => setText(e.target.value)} placeholder="Pin a scheme for the room…" maxLength={200} />
         <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }}>Pin</button>
       </form>
     </Card>
@@ -236,6 +263,9 @@ export function FloorApp() {
   const [huddleReason, setHuddleReason] = useState("");
   const [appealAmt, setAppealAmt] = useState<Record<number, string>>({});
   const [safeAmt, setSafeAmt] = useState("");
+  const [view, setView] = useSubView("floor", "today", ["today", "politics", "crew", "safety"] as const);
+  const [boardCap, setBoardCap] = useState(8);
+  const [standingQuery, setStandingQuery] = useState("");
   const onBetPick = useCallback((id: number, v: string) => setBetPick((prev) => ({ ...prev, [id]: v })), []);
   const onSettleWinner = useCallback((id: number, v: string) => setSettleWinner((prev) => ({ ...prev, [id]: v })), []);
 
@@ -245,25 +275,26 @@ export function FloorApp() {
   ].sort((a, b) => b.today - a.today);
 
   const draft = snap.world.draft;
-  const myTurn = draft ? draft.order[draft.turnIdx % draft.order.length] === snap.me.id : false;
+  const myTurn = draft ? draft.order[draft.turnIdx] === snap.me.id : false;
   const script = snap.world.script;
 
-  const jump = (id: string) => document.getElementById(id)?.scrollIntoView({ block: "start" });
   return (
     <div>
-      <div className="mb-3 flex flex-wrap gap-1.5" role="navigation" aria-label="Floor sections">
-        {([["floor-today", "📅 Today"], ["floor-politics", "🗳 Politics"], ["floor-crew", "🧑‍🤝‍🧑 Crew"], ["floor-safety", "🛟 Safety & bets"]] as [string, string][]).map(([id, label]) => (
-          <button key={id} type="button" className="rounded-full px-3 py-1.5 text-xs font-semibold" style={{ background: "var(--surface)", border: "1px solid var(--border)", color: "var(--text)" }} onClick={() => jump(id)}>{label}</button>
-        ))}
-      </div>
-      <div id="floor-today">
+      <SubNav label="Floor sections" value={view} onChange={setView}
+        options={[
+          { id: "today", label: "📅 Today" },
+          { id: "politics", label: "🗳 Politics" },
+          { id: "crew", label: "🧑‍🤝‍🧑 Crew" },
+          { id: "safety", label: "🛟 Safety & bets" },
+        ]} />
+      {view === "today" && (<div>
       <Card style={{ borderColor: "var(--amber)" }}>
         <p className="text-sm font-semibold">⚖️ THE BALANCE LAW — printed by Sal, non-negotiable</p>
         <p className="mt-1 font-mono text-sm">Quota: {fmt(snap.me.quota)}/day (Tier {me.tier}) · Payouts: ×{snap.me.payoutMult.toFixed(2)}</p>
         {snap.me.quota !== snap.me.quotaBase && (
           <p className="text-xs" style={{ color: "var(--dim)" }}>Base quota is {fmt(snap.me.quotaBase)} — Sal's mood bends it to {fmt(snap.me.quota)} today ({snap.world.salMood.kind === "generous" ? "generous, −10%" : "sour, +5%"}). The bent number is the one you're judged against.</p>
         )}
-        <p className="text-xs" style={{ color: "var(--dim)" }}>Quotas climb <b>+10%</b> per tier; payouts climb <b>+15%</b> per tier — the pay outruns the quota, on purpose. Today: {fmt(me.todayEarned)} banked · {me.daysMet} quotas met · {me.strikes} strikes this season{me.center.independent ? " · INDEPENDENT — no quota, no Sal" : ""}</p>
+        <p className="text-xs" style={{ color: "var(--dim)" }}>Quotas climb <b>+10%</b> per tier; payouts climb <b>+15%</b> per tier — the pay outruns the quota, on purpose. Today: {fmt(me.todayEarned)} banked · {me.daysMet} {plural(me.daysMet, "quota", "quotas")} met · {me.strikes} {plural(me.strikes, "strike", "strikes")} this season{me.center.independent ? " · INDEPENDENT — no quota, no Sal" : ""}</p>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>Strike rule: miss quota on a weekday and it's a strike (−5 cred, and cred never drops below 0), posted to Notices naming the day it judges — including days that roll over while you're away. Strikes are cred pressure ONLY: there is no strike limit and Sal never fires an operator over strikes — what ends a run is the federal case (capture), not the strike count. The count resets to 0 every new season, same as quotas. One free pass: a scoreless Day 1, because a first day you never got going doesn't strike.</p>
         <p className="mt-1 text-xs font-semibold" style={{ color: snap.world.salMood.kind === "generous" ? "var(--accent)" : snap.world.salMood.kind === "sour" ? "var(--red)" : "var(--dim)" }}>
           Sal today: {snap.world.salMood.kind === "generous" ? "GENEROUS — quota's 10% lighter. Somebody's kid must've called him 'coach.'" : snap.world.salMood.kind === "sour" ? "SOUR — quota's 5% heavier and he's counting dials. Keep your head down and your numbers up." : "STANDARD — business as usual on the floor."}
@@ -292,10 +323,12 @@ export function FloorApp() {
       <SectionTitle>Leaderboard — today</SectionTitle>
       <Card>
         <ol className="space-y-1">
-          {board.slice(0, 12).map((r, i) => (
+          {board.slice(0, boardCap).map((r, i) => (
             <BoardRow key={r.name} rank={i + 1} name={r.name} tag={r.tag} today={r.today} me={r.me} />
           ))}
         </ol>
+        <ShowMore shown={Math.min(boardCap, board.length)} total={board.length} noun="operators"
+          onMore={() => setBoardCap((n) => n + 11)} />
       </Card>
 
       <SectionTitle>Script of the day — vote</SectionTitle>
@@ -312,9 +345,8 @@ export function FloorApp() {
         </div>
       </Card>
 
-      </div>
-
-      <div id="floor-politics">
+      </div>)}
+      {view === "politics" && (<div>
       <SectionTitle>Floor politics — blocs & standings</SectionTitle>
       <div className="space-y-2">
         {snap.meta.blocs.map((b) => {
@@ -325,16 +357,25 @@ export function FloorApp() {
       </div>
       <Card style={{ marginTop: 8 }}>
         <p className="text-sm font-semibold">Your standings</p>
+        <div className="mt-2">
+          <SearchBox label="Search standings" value={standingQuery} onChange={setStandingQuery} placeholder="Search coworkers…" />
+        </div>
         <div className="mt-1 space-y-1">
           {snap.players.filter((p) => p.id !== snap.me.id).map((p) => {
             const mine = me.stance[`p:${p.id}`] ?? 0;
             const s = stanceLabel(mine);
             return <StanceRow key={p.id} name={p.name} label={s.t} color={s.c} valueText={` (${mine > 0 ? "+" : ""}${mine})`} />;
           })}
-          {snap.meta.coworkers.slice(0, 6).map((c) => {
+          {snap.meta.coworkers
+            .filter((c) => !standingQuery.trim() || c.name.toLowerCase().includes(standingQuery.trim().toLowerCase()))
+            .slice(0, standingQuery.trim() ? 17 : 6)
+            .map((c) => {
             const v = me.stance[c.id] ?? 0; const s = stanceLabel(v);
             return <StanceRow key={c.id} name={c.name} mood={snap.world.moods.coworkers[c.id] ?? "steady"} label={s.t} color={s.c} valueText="" />;
           })}
+          {!standingQuery.trim() && snap.meta.coworkers.length > 6 && (
+            <p className="text-xs" style={{ color: "var(--dim)" }}>Showing 6 of {snap.meta.coworkers.length} coworkers — search to find the rest.</p>
+          )}
         </div>
         {me.receipts.length > 0 && (
           <div className="mt-2">
@@ -344,7 +385,7 @@ export function FloorApp() {
         )}
         <div className="mt-2 flex flex-wrap gap-2">
           {snap.players.filter((p) => p.id !== snap.me.id).map((p) => (
-            <span key={p.id} className="inline-flex gap-1">
+            <span key={p.id} className="flex w-full flex-wrap gap-1">
               <ActBtn kind="heatBuddy" args={{ toId: p.id }} color="var(--surface2)">Heat-buddy {p.name.split(" ")[0]}</ActBtn>
               <ActBtn kind="gift" args={{ toId: p.id }} color="var(--surface2)">Gift $25</ActBtn>
               <ActBtn kind="alibi" args={{ toId: p.id }} color="var(--surface2)">Vouch (alibi)</ActBtn>
@@ -370,9 +411,8 @@ export function FloorApp() {
         </p>
       </Card>
 
-      </div>
-
-      <div id="floor-crew">
+      </div>)}
+      {view === "crew" && (<div>
       <SectionTitle>Break room</SectionTitle>
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>The vending machine hums. The yogurt expired in March. This is the floor's sacred text. (Snacks: stress -2. Yogurt eaten so far: {me.yogurt})</p>
@@ -438,7 +478,7 @@ export function FloorApp() {
       <Card>
         <p className="text-sm" style={{ color: "var(--dim)" }}>One of the 17 coworkers is the task force's CI. Accusations are public events — a wrong one costs heat and standing. {snap.world.informantKnown ? "You know who it is." : ""} {snap.world.informantFed ? "Currently eating your disinformation." : ""}</p>
         <div className="mt-2 flex gap-2">
-          <select aria-label="Accuse a coworker" className="flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={accuseId} onChange={(e) => setAccuseId(e.target.value)}>
+          <select aria-label="Accuse a coworker" className="min-w-0 flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={accuseId} onChange={(e) => setAccuseId(e.target.value)}>
             {snap.meta.coworkers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
           <ActBtn kind="accuse" args={{ coworkerId: accuseId }} color="#3f1d1d" confirmText="Tap again — accusations are PUBLIC">Accuse</ActBtn>
@@ -471,7 +511,7 @@ export function FloorApp() {
               </div>
             )}
             <div className="mt-2 flex gap-2">
-              <select aria-label="Hire a coworker" className="flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={hireId} onChange={(e) => setHireId(e.target.value)}>
+              <select aria-label="Hire a coworker" className="min-w-0 flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={hireId} onChange={(e) => setHireId(e.target.value)}>
                 {snap.meta.coworkers.map((c) => <option key={c.id} value={c.id}>{c.name} — skill {c.skill}</option>)}
               </select>
               <ActBtn kind="hireCrew" args={{ coworkerId: hireId }} color="var(--surface2)">Hire (market wage)</ActBtn>
@@ -481,16 +521,15 @@ export function FloorApp() {
         </>
       )}
 
-      </div>
-
-      <div id="floor-safety">
+      </div>)}
+      {view === "safety" && (<div>
       <SectionTitle>Room safety nets</SectionTitle>
       <Card>
-        <p className="text-sm"><b>Mutual insurance pool:</b> {fmt(snap.world.insurancePool)} in the pool · {snap.world.insuranceMembers.length} members</p>
+        <p className="text-sm"><b>Mutual insurance pool:</b> {fmt(snap.world.insurancePool)} in the pool · {snap.world.insuranceMembers.length} {plural(snap.world.insuranceMembers.length, "member", "members")}</p>
         {!me.hasInsurance && <div className="mt-1"><ActBtn kind="insuranceJoin">Join the pool ($60/day, up to $1,500 back on capture)</ActBtn></div>}
         <p className="mt-3 text-sm"><b>Safehouse network:</b> {fmt(snap.world.safehouse.fund)} funded · level {snap.world.safehouse.level} (usable by any member's fugitive at level 1+)</p>
         <form className="mt-1 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (safeAmt) { void act("safehouseFund", { amount: Number(safeAmt) }); setSafeAmt(""); } }}>
-          <input aria-label="Safehouse contribution" type="number" min={10} className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={safeAmt} onChange={(e) => setSafeAmt(e.target.value)} placeholder="Contribute $" />
+          <input aria-label="Safehouse contribution" type="number" min={10} className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={safeAmt} onChange={(e) => setSafeAmt(e.target.value)} placeholder="Contribute $" />
           <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }}>Fund</button>
         </form>
         <p className="mt-3 text-sm"><b>Bail rotation:</b> {snap.world.bailRotation.map((id) => snap.players.find((p) => p.id === id)?.name ?? `#${id}`).join(" → ") || "—"}</p>
@@ -518,7 +557,7 @@ export function FloorApp() {
           </div>
         )}
         <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (huddleReason.trim()) { void act("huddle", { reason: huddleReason }); setHuddleReason(""); } }}>
-          <input aria-label="Huddle reason" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={huddleReason} onChange={(e) => setHuddleReason(e.target.value)} placeholder="Emergency huddle reason…" maxLength={120} />
+          <input aria-label="Huddle reason" className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={huddleReason} onChange={(e) => setHuddleReason(e.target.value)} placeholder="Emergency huddle reason…" maxLength={120} />
           <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "#7c2d12", border: "1px solid var(--border)", color: "#fed7aa" }}>🚨 Huddle</button>
         </form>
       </Card>
@@ -537,14 +576,14 @@ export function FloorApp() {
               onPick={onBetPick} onWinner={onSettleWinner} />
           ))}
         </div>
-        <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); if (betDesc.trim() && betStake) { void act("betCreate", { desc: betDesc, stake: Number(betStake), kind: "manual" }); setBetDesc(""); setBetStake(""); } }}>
-          <input aria-label="Bet description" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={betDesc} onChange={(e) => setBetDesc(e.target.value)} placeholder="New side bet…" maxLength={120} />
+        <form className="mt-2 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); if (betDesc.trim() && betStake) { void act("betCreate", { desc: betDesc, stake: Number(betStake), kind: "manual" }); setBetDesc(""); setBetStake(""); } }}>
+          <input aria-label="Bet description" className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={betDesc} onChange={(e) => setBetDesc(e.target.value)} placeholder="New side bet…" maxLength={120} />
           <input aria-label="Bet stake" type="number" min={10} className="w-24 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={betStake} onChange={(e) => setBetStake(e.target.value)} placeholder="Stake $" />
           <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }}>Post</button>
         </form>
         <button type="button" className="mt-2 text-sm" style={{ color: "var(--accent)" }} onClick={() => void act("betCreate", { desc: "First operator captured this season", stake: 100, kind: "firstCapture" })}>Post the $100 first-capture pool</button>
       </Card>
-      </div>
+      </div>)}
     </div>
   );
 }
@@ -557,6 +596,7 @@ export function EmpireApp() {
   const [synFund, setSynFund] = useState("");
   const syn = snap.world.syndicate;
   const nextStage = me.center.stage + 1;
+  const [view, setView] = useSubView("empire", "center", ["center", "build", "syndicate"] as const);
   return (
     <div>
       {snap.world.raid?.active && (
@@ -566,6 +606,13 @@ export function EmpireApp() {
           <div className="mt-2"><ActBtn kind="shred" color="#7f1d1d">🗑️ SHRED (you: {snap.world.raid.shreds[String(snap.me.id)] ?? 0})</ActBtn></div>
         </Card>
       )}
+      <SubNav label="Empire sections" value={view} onChange={setView}
+        options={[
+          { id: "center", label: "🏢 Your center" },
+          { id: "build", label: "🧱 Build pieces" },
+          { id: "syndicate", label: "🤝 Syndicate" },
+        ]} />
+      {view === "center" && (<>
       <Card>
         <p className="font-semibold">{me.center.name || "Your center"} — Stage {me.center.stage}/4 {me.center.independent && <span style={{ color: "var(--accent)" }}>· INDEPENDENT</span>}</p>
         <p className="text-sm" style={{ color: "var(--dim)" }}>
@@ -580,11 +627,13 @@ export function EmpireApp() {
           <div className="mt-2"><ActBtn kind="quitSal" color="#3f1d1d" confirmText="Tap again to QUIT SAL — quotas end, he becomes a rival">Quit Sal & go independent</ActBtn></div>
         )}
         <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); void act("centerName", { name: centerName }); }}>
-          <input aria-label="Center name" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={centerName} onChange={(e) => setCenterName(e.target.value)} placeholder="Name your center…" maxLength={40} />
+          <input aria-label="Center name" className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={centerName} onChange={(e) => setCenterName(e.target.value)} placeholder="Name your center…" maxLength={40} />
           <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--surface2)", border: "1px solid var(--border)" }}>Name it</button>
         </form>
       </Card>
 
+      </>)}
+      {view === "build" && (<>
       <SectionTitle>Build it piece by piece</SectionTitle>
       <div className="grid grid-cols-2 gap-2">
         {Object.entries(CENTER_PIECES).map(([key, piece]) => {
@@ -620,12 +669,14 @@ export function EmpireApp() {
         </>
       )}
 
+      </>)}
+      {view === "syndicate" && (<>
       <SectionTitle>The syndicate — co-owned center</SectionTitle>
       {!syn ? (
         <Card>
           <p className="text-sm" style={{ color: "var(--dim)" }}>One center owned by the room: shared costs, shared income, hire decisions in the open, and a raid that lands on every owner's door at once.</p>
           <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); void act("syndicateFound", { name: synName || "The Syndicate" }); }}>
-            <input aria-label="Syndicate name" className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={synName} onChange={(e) => setSynName(e.target.value)} placeholder="Syndicate name" maxLength={40} />
+            <input aria-label="Syndicate name" className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={synName} onChange={(e) => setSynName(e.target.value)} placeholder="Syndicate name" maxLength={40} />
             <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }}>Found it ($2,500)</button>
           </form>
         </Card>
@@ -637,7 +688,7 @@ export function EmpireApp() {
           {syn.owners.includes(snap.me.id) && (
             <div className="mt-2 space-y-2">
               <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (synFund) { void act("syndicateFund", { amount: Number(synFund) }); setSynFund(""); } }}>
-                <input aria-label="Syndicate funding" type="number" min={10} className="flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={synFund} onChange={(e) => setSynFund(e.target.value)} placeholder="Fund the treasury $" />
+                <input aria-label="Syndicate funding" type="number" min={10} className="min-w-0 flex-1 rounded-xl px-3 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={synFund} onChange={(e) => setSynFund(e.target.value)} placeholder="Fund the treasury $" />
                 <button type="submit" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--surface2)", border: "1px solid var(--border)" }}>Fund</button>
               </form>
               <div className="flex flex-wrap gap-2">
@@ -645,12 +696,13 @@ export function EmpireApp() {
                   <ActBtn key={key} kind="syndicateBuy" args={{ piece: key }} color="var(--surface2)">{piece.name} ({fmt(piece.price)})</ActBtn>
                 ))}
                 <ActBtn kind="syndicateStage" color="var(--surface2)">Upgrade stage</ActBtn>
-                <ActBtn kind="syndicateWithdraw" color="var(--surface2)">Withdraw my share</ActBtn>
+                <ActBtn kind="syndicateWithdraw" color="var(--surface2)">Withdraw share &amp; leave</ActBtn>
               </div>
             </div>
           )}
         </Card>
       )}
+      </>)}
     </div>
   );
 }
@@ -686,6 +738,13 @@ export function BasementApp() {
   const [bTarget, setBTarget] = useState(snap.players.find((p) => p.id !== snap.me.id)?.id ?? 0);
   const [bAmount, setBAmount] = useState("");
   const locked = me.confiscated.includes("basement");
+  const [view, setView] = useSubView("basement", "contracts", ["contracts", "burners", "services", "bounties"] as const);
+  const [serviceQuery, setServiceQuery] = useState("");
+  const [serviceCap, setServiceCap] = useState(8);
+  const visibleServices = snap.world.services.filter((sv) => {
+    const needle = serviceQuery.trim().toLowerCase();
+    return !needle || `${sv.kind} ${sv.desc} ${sv.sellerName}`.toLowerCase().includes(needle);
+  });
   return (
     <div>
       {locked && (
@@ -695,6 +754,14 @@ export function BasementApp() {
           <div className="mt-2"><ActBtn kind="basementBuyback">Buy fresh access ({me.ricoUnlocked ? "$300" : "$500"})</ActBtn></div>
         </Card>
       )}
+      <SubNav label="Basement sections" value={view} onChange={setView}
+        options={[
+          { id: "contracts", label: "📋 Contracts", badge: snap.world.contracts.length },
+          { id: "burners", label: "🔥 Burners & leads" },
+          { id: "services", label: "🛠 Services", badge: snap.world.services.length },
+          { id: "bounties", label: "🎯 Bounties", badge: snap.world.bounties.filter((b) => !b.claimedBy).length },
+        ]} />
+      {view === "contracts" && (<>
       <SectionTitle>Contracts board — commissioned work</SectionTitle>
       <Card>
         {me.contractActive ? (
@@ -709,9 +776,11 @@ export function BasementApp() {
           </div>
         )}
       </Card>
+      </>)}
+      {view === "burners" && (<>
       <SectionTitle>Burners & premium leads</SectionTitle>
       <Card>
-        <p className="text-xs" style={{ color: "var(--dim)" }}>Burner numbers shed heat — less each time, pricier each time, hard cap of 3 per season. The loop is closed by arithmetic, not by trust. A stocked burner (the tutorial's starter bundle) spends free on the same ladder.</p>
+        <p className="text-xs" style={{ color: "var(--dim)" }}>Burner numbers shed heat — $100 / $200 / $300, shedding −12 / −8 / −5 heat, hard cap of 3 per season. The loop is closed by arithmetic, not by trust. A stocked burner (the tutorial's starter bundle) spends free on the same ladder.</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <ActBtn kind="burnerBuy" color="var(--surface2)">Buy a burner (#{me.burnersSeason + 1} this season)</ActBtn>
           {(me.burnerStock ?? 0) > 0 && <ActBtn kind="burnerUse" color="var(--accent-dim)">Use stocked burner (free) — {me.burnerStock} in hand</ActBtn>}
@@ -719,14 +788,27 @@ export function BasementApp() {
           <ActBtn kind="lifeline" args={{ kind: "gordy" }} color="var(--surface2)">Ask Gordy for a tip</ActBtn>
         </div>
       </Card>
+      </>)}
+      {view === "services" && (<>
       <SectionTitle>Player-run services</SectionTitle>
       <p className="-mt-1 text-xs" style={{ color: "var(--dim)" }}>Operators selling to operators: leads, laundry routes, fixer access — at player-set prices. The room is each other's Basement.</p>
+      {snap.world.services.length > 3 && (
+        <div className="mt-2">
+          <SearchBox label="Search services" value={serviceQuery}
+            onChange={(v) => { setServiceQuery(v); setServiceCap(8); }} placeholder="Search services or sellers…" />
+        </div>
+      )}
       <div className="mt-2 space-y-2">
-        {snap.world.services.map((s) => (
+        {visibleServices.slice(0, serviceCap).map((s) => (
           <ServiceRow key={s.id} id={s.id} kind={s.kind} price={s.price} desc={s.desc} sellerName={s.sellerName} mine={s.sellerId === snap.me.id} />
         ))}
         {snap.world.services.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>No listings yet. Post the first one below.</p>}
+        {snap.world.services.length > 0 && visibleServices.length === 0 && (
+          <p className="text-sm" style={{ color: "var(--dim)" }}>No services match "{serviceQuery.trim()}".</p>
+        )}
       </div>
+      <ShowMore shown={Math.min(serviceCap, visibleServices.length)} total={visibleServices.length} noun="services"
+        onMore={() => setServiceCap((n) => n + 8)} />
       <Card style={{ marginTop: 8 }}>
         <div className="grid grid-cols-3 gap-2">
           <select aria-label="Service kind" className="rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -743,6 +825,8 @@ export function BasementApp() {
         </button>
       </Card>
 
+      </>)}
+      {view === "bounties" && (<>
       <SectionTitle>Bounties — PvP with receipts</SectionTitle>
       <div className="space-y-2">
         {snap.world.bounties.filter((b) => !b.claimedBy).map((b) => (
@@ -755,7 +839,7 @@ export function BasementApp() {
       {snap.players.length > 1 && (
         <Card style={{ marginTop: 8 }}>
           <div className="flex gap-2">
-            <select aria-label="Bounty target" className="flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={bTarget} onChange={(e) => setBTarget(Number(e.target.value))}>
+            <select aria-label="Bounty target" className="min-w-0 flex-1 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={bTarget} onChange={(e) => setBTarget(Number(e.target.value))}>
               {snap.players.filter((p) => p.id !== snap.me.id).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
             <input aria-label="Bounty amount" type="number" min={50} className="w-28 rounded-xl px-2 py-2 text-sm" style={{ background: "var(--surface2)", border: "1px solid var(--border)", color: "var(--text)" }} value={bAmount} onChange={(e) => setBAmount(e.target.value)} placeholder="Amount $" />
@@ -764,6 +848,10 @@ export function BasementApp() {
           <p className="mt-1 text-[11px]" style={{ color: "var(--dim)" }}>Escrowed up front. Paid on proof events — a landed rumor or poach.</p>
         </Card>
       )}
+      {snap.world.bounties.length === 0 && (
+        <p className="text-sm" style={{ color: "var(--dim)" }}>No bounties posted. {snap.players.length > 1 ? "Post the first one above." : "Bounties unlock when partners join."}</p>
+      )}
+      </>)}
     </div>
   );
 }
@@ -773,9 +861,18 @@ export function StatsApp() {
   const me = snap.me.state;
   const [hostId, setHostId] = useState(-1);
   const offshoreTotal = me.offshore.caymans + me.offshore.panama + me.offshore.dubai + (me.offshore.okafor ?? 0);
-  const seizureEst = Math.round(me.balance * (me.fixerAccess ? 0.6 : 0.85));
+  const seizureEst = Math.round(Math.max(0, me.balance) * (me.fixerAccess ? 0.6 : 0.85));
+  const [view, setView] = useSubView("stats", "overview", ["overview", "survival", "file", "endings"] as const);
   return (
     <div>
+      <SubNav label="Stats sections" value={view} onChange={setView}
+        options={[
+          { id: "overview", label: "📊 Overview" },
+          { id: "survival", label: "🛟 Survival" },
+          { id: "file", label: "🗂 Your file" },
+          { id: "endings", label: "🚪 Endings" },
+        ]} />
+      {view === "overview" && (<>
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>{me.profile.name} · {me.profile.hometown} · Tier {me.tier} · {me.status.toUpperCase()}{me.center.independent ? " · INDEPENDENT" : ""}</p>
         <p className="mt-1 font-mono text-3xl font-bold">{fmt(snap.me.netWorth)}</p>
@@ -797,6 +894,8 @@ export function StatsApp() {
         <Card>Center<br /><span className="font-mono text-lg">{me.center.stage === 0 ? "—" : `Stage ${me.center.stage}`}</span></Card>
       </div>
 
+      </>)}
+      {view === "survival" && (<>
       <SectionTitle>Survival</SectionTitle>
       <Card>
         <div className="flex flex-wrap gap-2">
@@ -831,12 +930,14 @@ export function StatsApp() {
         {me.status === "jailed" && <p className="mt-2 text-sm">Inside until Day {me.jailReleaseDay}. The plea deal lives on the Floor screen; your partners can post your $800 bail from there too.</p>}
       </Card>
 
+      </>)}
+      {view === "file" && (<>
       <SectionTitle>Active effects</SectionTitle>
       <Card>
         <ul className="space-y-1 text-sm" style={{ color: "var(--dim)" }}>
           <li>Bank perk: {snap.meta.banks.find((b) => b.id === me.profile.bankId)?.perk}</li>
           <li>Lawyer tier: {me.lawyerTier} · Fixer: {me.fixerAccess ? "on retainer" : "none"} · Insurance: {me.hasInsurance ? "in the mutual pool" : "none"}</li>
-          <li>Rookie grace: {me.graceDays} day(s) of low sting density left</li>
+          <li>Rookie grace: {me.graceDays} {plural(me.graceDays, "day", "days")} of low sting density left</li>
           <li>Difficulty: {me.difficulty}{me.pendingDifficulty ? ` → ${me.pendingDifficulty} at rollover` : ""} · Vex's record: {me.vex.right}/{me.vex.called} tips right</li>
           <li>Lifestyle: {me.lifestyle.length ? me.lifestyle.map((id) => snap.meta.lifestyle.find((l) => l.id === id)?.name ?? id).join(", ") : "nothing the feds can itemize yet"}</li>
           <li>Titles: {me.titles.length ? me.titles.join(", ") : "none earned yet"}</li>
@@ -868,6 +969,8 @@ export function StatsApp() {
         )}
       </Card>
 
+      </>)}
+      {view === "survival" && (<>
       <SectionTitle>Wind down — tonight's choice</SectionTitle>
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>Chosen now, lands at rollover. {me.restChoice ? `Tonight: ${me.restChoice === "sleep" ? "real sleep (stress -18)" : me.restChoice === "oil" ? "the oil change you've been dodging (stress +8, weirdly)" : "a long call with Mom"}.` : "Sleep hard, dodge a chore, or call your mother — stress is a sentencing factor here."}</p>
@@ -878,6 +981,8 @@ export function StatsApp() {
         </div>
       </Card>
 
+      </>)}
+      {view === "endings" && (<>
       <SectionTitle>Exits & endings</SectionTitle>
       <Card>
         <p className="text-xs" style={{ color: "var(--dim)" }}>A run deserves an ending shape. The billionaire door opens at $1B net worth; the center can be sold any time it's standing; $50,000 offshore buys the island.</p>
@@ -890,6 +995,7 @@ export function StatsApp() {
         </div>
         {me.endedKind && <p className="mt-2 text-sm" style={{ color: "var(--accent)" }}>This run's ending: {me.endedKind}. The plaque wall keeps the receipts.</p>}
       </Card>
+      </>)}
     </div>
   );
 }
@@ -897,22 +1003,43 @@ export function StatsApp() {
 export function NumbersApp() {
   const { snap } = useGame();
   const s = snap.me.state.stats;
-  const rows: [string, string][] = [
-    ["Lifetime earned", fmt(s.earned)], ["This season", fmt(snap.me.state.seasonEarned)],
-    ["Calls won", String(s.callsWon)], ["Calls lost", String(s.callsLost)],
-    ["Reports filed against you", String(s.reports)], ["Biggest single bag", fmt(s.biggestBag)],
-    ["Captures", String(snap.me.state.captures)], ["Coins launched", String(s.coinsLaunched)],
-    ["Rug pulls", String(s.rugPulls)], ["Player transfers sent", String(s.transfers)],
-    ["Corporate closes", String(s.corpCloses)], ["Boxes shredded", String(s.shreds)],
-    ["Days on the floor", String(s.daysPlayed)], ["Quotas met (career)", String(snap.me.state.daysMet)],
+  const groups: { title: string; rows: [string, string][] }[] = [
+    {
+      title: "💰 Money",
+      rows: [
+        ["Lifetime earned", fmt(s.earned)], ["This season", fmt(snap.me.state.seasonEarned)],
+        ["Biggest single bag", fmt(s.biggestBag)], ["Corporate closes", String(s.corpCloses)],
+      ],
+    },
+    {
+      title: "📞 Calls & quotas",
+      rows: [
+        ["Calls won", String(s.callsWon)], ["Calls lost", String(s.callsLost)],
+        ["Reports filed against you", String(s.reports)], ["Quotas met (career)", String(snap.me.state.daysMet)],
+        ["Days on the floor", String(s.daysPlayed)],
+      ],
+    },
+    {
+      title: "🪙 Empire & risk",
+      rows: [
+        ["Captures", String(snap.me.state.captures)], ["Coins launched", String(s.coinsLaunched)],
+        ["Rug pulls", String(s.rugPulls)], ["Player transfers sent", String(s.transfers)],
+        ["Boxes shredded", String(s.shreds)],
+      ],
+    },
   ];
   return (
     <div>
-      <div className="grid grid-cols-2 gap-2">
-        {rows.map(([k, v]) => (
-          <Card key={k}><p className="text-xs" style={{ color: "var(--dim)" }}>{k}</p><p className="font-mono text-xl font-bold">{v}</p></Card>
-        ))}
-      </div>
+      {groups.map((g) => (
+        <div key={g.title}>
+          <SectionTitle>{g.title}</SectionTitle>
+          <div className="grid grid-cols-2 gap-2">
+            {g.rows.map(([k, v]) => (
+              <Card key={k}><p className="text-xs" style={{ color: "var(--dim)" }}>{k}</p><p className="font-mono text-xl font-bold">{v}</p></Card>
+            ))}
+          </div>
+        </div>
+      ))}
       <p className="mt-3 text-xs" style={{ color: "var(--dim)" }}>Your numbers, nobody else's — the race board on Plaques is where they get compared.</p>
     </div>
   );
@@ -921,8 +1048,23 @@ export function NumbersApp() {
 export function PlaquesApp() {
   const { snap } = useGame();
   const race = [...snap.players].sort((a, b) => b.netWorth - a.netWorth);
+  const [view, setView] = useSubView("plaques", "race", ["race", "plaques", "legacy"] as const);
+  const [query, setQuery] = useState("");
+  const [cap, setCap] = useState(10);
+  const needle = query.trim().toLowerCase();
+  const plaques = [...snap.world.plaques].reverse()
+    .filter((pl) => !needle || `${pl.title} ${pl.holder} ${pl.detail}`.toLowerCase().includes(needle));
+  const legacy = [...snap.world.legacyCards].reverse()
+    .filter((c) => !needle || `${c.playerName} season ${c.season} ${c.ending}`.toLowerCase().includes(needle));
   return (
     <div>
+      <SubNav label="Plaques sections" value={view} onChange={setView}
+        options={[
+          { id: "race", label: "🏁 The race" },
+          { id: "plaques", label: "🏆 Plaques", badge: snap.world.plaques.length },
+          { id: "legacy", label: "🃏 Legacy Cards", badge: snap.world.legacyCards.length },
+        ]} />
+      {view === "race" && (<>
       <SectionTitle>🏁 The billionaire race — live</SectionTitle>
       <div className="space-y-2">
         {race.map((p, i) => (
@@ -932,26 +1074,44 @@ export function PlaquesApp() {
               <span className="font-mono">{fmt(p.netWorth)}</span>
             </div>
             <div className="mt-1"><Meter label="Road to $1B" value={Math.max(0, p.netWorth)} max={1_000_000_000} color="var(--amber)" /></div>
-            <p className="text-xs" style={{ color: "var(--dim)" }}>{p.titles.join(" · ") || "No titles yet"} · {p.captures} captures · {p.status}</p>
+            <p className="text-xs" style={{ color: "var(--dim)" }}>{p.titles.join(" · ") || "No titles yet"} · {p.captures} {plural(p.captures, "capture", "captures")} · {p.status}</p>
           </Card>
         ))}
       </div>
 
+      </>)}
+      {view === "plaques" && (<>
       <SectionTitle>MP plaques</SectionTitle>
+      {snap.world.plaques.length > 3 && (
+        <SearchBox label="Search plaques" value={query}
+          onChange={(v) => { setQuery(v); setCap(10); }} placeholder="Search plaques or holders…" />
+      )}
       {snap.world.plaques.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>No plaques yet. First Caught, Last Free, Biggest Bag, The Snitch — glory and shame, engraved.</p>}
+      {snap.world.plaques.length > 0 && plaques.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>No plaques match "{query.trim()}".</p>}
       <div className="space-y-2">
-        {[...snap.world.plaques].reverse().map((pl) => (
+        {plaques.slice(0, cap).map((pl) => (
           <Card key={pl.id}><p className="text-sm">🏆 <b>{pl.title}</b> — {pl.holder}</p><p className="text-xs" style={{ color: "var(--dim)" }}>{pl.detail} · Season {pl.season}</p></Card>
         ))}
       </div>
-
+      <ShowMore shown={Math.min(cap, plaques.length)} total={plaques.length} noun="plaques"
+        onMore={() => setCap((n) => n + 10)} />
+      </>)}
+      {view === "legacy" && (<>
       <SectionTitle>Trophy Wall — Legacy Cards</SectionTitle>
+      {snap.world.legacyCards.length > 3 && (
+        <SearchBox label="Search legacy cards" value={query}
+          onChange={(v) => { setQuery(v); setCap(10); }} placeholder="Search legacy cards…" />
+      )}
       {snap.world.legacyCards.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>The wall fills at each season's awards ceremony.</p>}
+      {snap.world.legacyCards.length > 0 && legacy.length === 0 && <p className="text-sm" style={{ color: "var(--dim)" }}>No legacy cards match "{query.trim()}".</p>}
       <div className="space-y-2">
-        {[...snap.world.legacyCards].reverse().map((c, i) => (
-          <Card key={i}><p className="text-sm font-semibold">{c.playerName} — Season {c.season}</p><p className="text-xs" style={{ color: "var(--dim)" }}>Earned {fmt(c.earned)} · biggest bag {fmt(c.biggestBag)} · {c.captures} captures · ended: {c.ending}</p></Card>
+        {legacy.slice(0, cap).map((c, i) => (
+          <Card key={i}><p className="text-sm font-semibold">{c.playerName} — Season {c.season}</p><p className="text-xs" style={{ color: "var(--dim)" }}>Earned {fmt(c.earned)} · biggest bag {fmt(c.biggestBag)} · {c.captures} {plural(c.captures, "capture", "captures")} · ended: {c.ending}</p></Card>
         ))}
       </div>
+      <ShowMore shown={Math.min(cap, legacy.length)} total={legacy.length} noun="legacy cards"
+        onMore={() => setCap((n) => n + 10)} />
+      </>)}
     </div>
   );
 }
@@ -959,14 +1119,41 @@ export function PlaquesApp() {
 export function StoreApp() {
   const { snap } = useGame();
   const me = snap.me.state;
+  const [view, setView] = useSubView("store", "skills", ["skills", "gear", "lifestyle", "protection"] as const);
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const match = (text: string) => !needle || text.toLowerCase().includes(needle);
+  // Searching spans every shelf; otherwise one group shows at a time.
+  const show = (v: typeof view) => view === v || !!needle;
+  const skills = SKILL_DEFS.filter((x) => match(`${x.name} ${x.desc}`));
+  const upgrades = UPGRADE_DEFS.filter((x) => match(`${x.name} ${x.desc}`));
+  const utils = UTIL_APPS.filter((x) => match(`${x.name} ${x.desc}`));
+  const ringtones = RINGTONES.filter((x) => match(`${x.name} ${x.note}`));
+  const lifestyle = snap.meta.lifestyle.filter((x) => match(x.name));
+  const anyMatch = skills.length + upgrades.length + utils.length + ringtones.length + lifestyle.length > 0
+    || match("protection lawyer fixer insurance counsel");
   return (
     <div>
-      <p className="text-sm" style={{ color: "var(--dim)" }}>Skills, gear, and the good life. Everything here is bought with what the floor paid you — and the lifestyle shelf reads out loud on a forfeiture list the day they come.</p>
+      <SubNav label="Store sections" value={view} onChange={setView}
+        options={[
+          { id: "skills", label: "🎓 Skills" },
+          { id: "gear", label: "📱 Gear & apps" },
+          { id: "lifestyle", label: "💎 Lifestyle" },
+          { id: "protection", label: "🛡 Protection" },
+        ]} />
+      <SearchBox label="Search the store" value={query} onChange={setQuery} placeholder="Search skills, gear, lifestyle…" />
+      {!needle && (
+        <p className="text-sm" style={{ color: "var(--dim)" }}>Skills, gear, and the good life. Everything here is bought with what the floor paid you — and the lifestyle shelf reads out loud on a forfeiture list the day they come.</p>
+      )}
+      {needle && !anyMatch && (
+        <p className="text-sm" style={{ color: "var(--dim)" }}>Nothing in the store matches "{query.trim()}".</p>
+      )}
 
-      <SectionTitle>Skill tree — {me.skillPoints} point(s) banked</SectionTitle>
+      {show("skills") && skills.length > 0 && (<>
+      <SectionTitle>Skill tree — {me.skillPoints} {plural(me.skillPoints, "point", "points")} banked</SectionTitle>
       <p className="-mt-1 text-xs" style={{ color: "var(--dim)" }}>Win calls to earn points. Level costs rise: 1, 2, 3, 4, 5.</p>
       <div className="mt-2 space-y-2">
-        {SKILL_DEFS.map((s) => {
+        {skills.map((s) => {
           const lvl = me.skills[s.id] ?? 0;
           return (
             <Card key={s.id}>
@@ -982,9 +1169,12 @@ export function StoreApp() {
         })}
       </div>
 
+      </>)}
+      {show("gear") && (upgrades.length > 0 || utils.length > 0) && (<>
+      {upgrades.length > 0 && (<>
       <SectionTitle>PhoneCare — handset upgrades</SectionTitle>
       <div className="space-y-2">
-        {UPGRADE_DEFS.map((u) => {
+        {upgrades.map((u) => {
           const lvl = me.upgrades[u.id] ?? 0;
           const price = Math.round(u.base * (lvl + 1) * (me.profile.bankId === "navyfed" ? 0.9 : 1));
           return (
@@ -1001,9 +1191,11 @@ export function StoreApp() {
         })}
       </div>
 
+      </>)}
+      {utils.length > 0 && (<>
       <SectionTitle>Utility apps</SectionTitle>
       <div className="space-y-2">
-        {UTIL_APPS.map((u) => {
+        {utils.map((u) => {
           const owned = me.utils.includes(u.id);
           const seized = me.confiscated.includes(u.id);
           return (
@@ -1022,10 +1214,14 @@ export function StoreApp() {
         })}
       </div>
 
+      </>)}
+      </>)}
+      {show("lifestyle") && (ringtones.length > 0 || lifestyle.length > 0) && (<>
+      {ringtones.length > 0 && (<>
       <SectionTitle>Ringtones</SectionTitle>
       <Card>
         <div className="space-y-2">
-          {RINGTONES.map((r) => {
+          {ringtones.map((r) => {
             const owned = me.ringtones.includes(r.id);
             return (
               <div key={r.id} className="flex items-center justify-between gap-2">
@@ -1040,9 +1236,11 @@ export function StoreApp() {
         </div>
       </Card>
 
+      </>)}
+      {lifestyle.length > 0 && (<>
       <SectionTitle>Lifestyle</SectionTitle>
       <div className="space-y-2">
-        {snap.meta.lifestyle.map((item) => {
+        {lifestyle.map((item) => {
           const owned = me.lifestyle.includes(item.id);
           return (
             <Card key={item.id}>
@@ -1057,6 +1255,9 @@ export function StoreApp() {
           );
         })}
       </div>
+      </>)}
+      </>)}
+      {show("protection") && match("protection lawyer fixer insurance counsel") && (<>
       <SectionTitle>Protection</SectionTitle>
       <Card>
         <div className="flex flex-wrap gap-2">
@@ -1066,6 +1267,7 @@ export function StoreApp() {
         </div>
         <p className="mt-2 text-xs" style={{ color: "var(--dim)" }}>Pooled retainer logic: the room's insurance pool and safehouse fund live on the Floor screen — institutions scale socially.</p>
       </Card>
+      </>)}
     </div>
   );
 }
@@ -1116,6 +1318,7 @@ export function SettingsApp() {
   const [sound, setSound] = useState(() => localStorage.getItem("kevin-mp-sound") !== "off");
   const [tts, setTts] = useState(() => localStorage.getItem("kevin-mp-tts") === "on");
   const [textSize, setTextSize] = useState(() => localStorage.getItem("kevin-mp-ts") ?? "1");
+  const [view, setView] = useSubView("settings", "operator", ["operator", "help", "display", "save"] as const);
 
   const context = [
     `Edition: Multiplayer (server edition)`,
@@ -1135,6 +1338,14 @@ export function SettingsApp() {
 
   return (
     <div>
+      <SubNav label="Settings sections" value={view} onChange={setView}
+        options={[
+          { id: "operator", label: "👤 Operator & room" },
+          { id: "help", label: "🎓 Help & game" },
+          { id: "display", label: "🔊 Sound & display" },
+          { id: "save", label: "🐛 Save & bugs" },
+        ]} />
+      {view === "operator" && (<>
       <SectionTitle>Operator</SectionTitle>
       <Card>
         <p className="text-sm"><b>{me.profile.name}</b> · {me.profile.gender} · {snap.meta.banks.find((b) => b.id === me.profile.bankId)?.name} · {me.profile.hometown}</p>
@@ -1143,11 +1354,14 @@ export function SettingsApp() {
 
       <SectionTitle>Room</SectionTitle>
       <Card>
-        <p className="font-mono text-sm">Code {snap.room.code} · {snap.room.phase} · pace {snap.room.pace}× · season {snap.world.seasonLen} days</p>
+        <p className="font-mono text-sm">Code {snap.room.code} · {snap.room.phase} · pace {snap.room.pace}× · season length {snap.world.seasonLen} days</p>
         {snap.me.isHost && (
           <div className="mt-2 flex flex-wrap gap-2">
             {snap.room.phase === "live" && <button type="button" className="rounded-xl px-3 py-2 text-sm font-medium" style={{ background: "var(--surface2)", border: "1px solid var(--border)" }} onClick={() => void host("pause")}>Pause the world</button>}
             {snap.room.phase === "paused" && <button type="button" className="rounded-xl px-3 py-2 text-sm font-medium" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }} onClick={() => void host("resume")}>Resume the world</button>}
+            {snap.players.filter((p) => p.id !== snap.me.id).map((p) => (
+              <button key={`host-${p.id}`} type="button" className="rounded-xl px-3 py-2 text-sm font-medium" style={{ background: "var(--surface2)", border: "1px solid var(--border)" }} onClick={() => void host("transfer", p.id)}>Make {p.name.split(" ")[0]} host</button>
+            ))}
             {snap.players.filter((p) => p.id !== snap.me.id).map((p) => (
               <button key={p.id} type="button" className="rounded-xl px-3 py-2 text-sm font-medium" style={{ background: "#3f1d1d", border: "1px solid var(--border)" }} onClick={() => void host("remove", p.id)}>Remove {p.name.split(" ")[0]}</button>
             ))}
@@ -1157,13 +1371,17 @@ export function SettingsApp() {
         <button type="button" className="mt-3 text-sm" style={{ color: "var(--red)" }} onClick={leaveRoom}>Leave this room (this device)</button>
       </Card>
 
+      </>)}
+      {view === "help" && (<>
       <SectionTitle>Help</SectionTitle>
       <Card>
-        <p className="text-sm">New here, or rusty? The tutorial walks the phone, the calls, the money, the heat and the seasons in 7 short steps — skip any time, replay any time.</p>
+        <p className="text-sm">New here, or rusty? The tutorial walks the phone, the calls, the money, the heat, and the seasons in 7 short steps — skip any time, replay any time.</p>
         <p className="mt-1 text-xs" style={{ color: "var(--dim)" }}>{me.tutorialDone ? "You already collected the starter bundle — replays pay in knowledge only." : "Finish it once and the starter bundle lands: $250 + a stocked burner."}</p>
         <div className="mt-2"><button type="button" className="rounded-xl px-3 py-2 text-sm font-semibold" style={{ background: "var(--accent-dim)", border: "1px solid var(--border)" }} onClick={openTutorial}>🎓 Open the tutorial</button></div>
       </Card>
 
+      </>)}
+      {view === "display" && (<>
       <SectionTitle>Sound & voices</SectionTitle>
       <Card>
         <div className="flex items-center justify-between">
@@ -1178,6 +1396,8 @@ export function SettingsApp() {
         </div>
       </Card>
 
+      </>)}
+      {view === "help" && (<>
       <SectionTitle>Game</SectionTitle>
       <Card>
         <p className="text-sm">Difficulty — <b>{me.difficulty}</b>{me.pendingDifficulty ? ` (→ ${me.pendingDifficulty} at rollover)` : ""}</p>
@@ -1190,6 +1410,8 @@ export function SettingsApp() {
         <p className="mt-3 text-sm">Speedrun clock: this room's world started {new Date(snap.world.startedAtMs).toLocaleDateString("en-US", { month: "short", day: "numeric" })} — Day {snap.world.day} and counting.</p>
       </Card>
 
+      </>)}
+      {view === "display" && (<>
       <SectionTitle>Accessibility</SectionTitle>
       <Card>
         <PrefToggle label="Colorblind-safe palette (red → orange, green → blue)" k="kevin-mp-cb" />
@@ -1207,6 +1429,8 @@ export function SettingsApp() {
         <p className="mt-2 text-[11px]" style={{ color: "var(--dim)" }}>Per-device settings — they live on this phone, not in the room.</p>
       </Card>
 
+      </>)}
+      {view === "save" && (<>
       <SectionTitle>Save export — KEVIN1</SectionTitle>
       <Card>
         <p className="text-sm" style={{ color: "var(--dim)" }}>Export this operator as a KEVIN1 code: readable by the single-player edition and by this game's join screen. One redemption per code — the lineage registry burns it on first use.</p>
@@ -1236,6 +1460,7 @@ export function SettingsApp() {
           <b style={{ color: "var(--text)" }}>Contact the dev:</b> Instagram DM <b style={{ color: "var(--text)" }}>@mutebabyy_</b> — paste the copied report there. "Send to Host" delivers the report as an in-game message to this room's host player, without leaving the game.
         </p>
       </Card>
+      </>)}
     </div>
   );
 }
