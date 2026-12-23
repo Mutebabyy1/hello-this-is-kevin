@@ -20,7 +20,7 @@ import type { Profile } from "./types";
 // Static snapshot metadata (banks/personas/scripts/…) is ~72% of every
 // 2.5s poll payload and never changes within a build. The client caches it
 // and sends this version back; the server then omits the block entirely.
-const META_VERSION = "mp-1.4.0";
+const META_VERSION = "mp-1.4.1";
 
 function roomCode(): string {
   const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -102,10 +102,25 @@ export function decodeSpSave(code: string): Record<string, unknown> | null {
   } catch { return null; }
 }
 
+// KEVIN1 codes are unsigned (the SP edition is client-side), so an import
+// can never be trusted at face value: anyone can paste a code claiming a
+// million dollars, and the name/town/bank inside the code are just as
+// forgeable — varying them mints a "new identity" per alt operator, who
+// can then transfer the seeded balance to a main operator and be removed,
+// repeatably. A per-identity claim therefore cannot bound the total
+// minted; only the cap can. The cap is fresh-start parity: $250 starting
+// balance + the $1,000 first-timer bonus a brand-new operator gets. An
+// imported veteran keeps identity, tier (clamped), and lifetime earnings
+// (capped), but never more cash than starting fresh — so a forged code
+// buys exactly nothing a fresh alt doesn't already get, and the alt-cycle
+// mint is closed. (Verified by exploit test: at the old $25,000 cap, three
+// forged alts moved $74,997 to a main operator in one sitting.)
+export const IMPORT_BALANCE_CAP = 1250;
+export const IMPORT_EARNED_CAP = 250000;
 function seedFromSp(p: ReturnType<typeof newPlayer>, sp: Record<string, unknown>) {
   const num = (v: unknown, d: number) => (typeof v === "number" && isFinite(v) ? v : d);
-  p.balance = Math.max(50, Math.round(num(sp.balance, p.balance)));
-  p.stats.earned = Math.round(num(sp.totalEarned, 0));
+  p.balance = Math.min(IMPORT_BALANCE_CAP, Math.max(50, Math.round(num(sp.balance, p.balance))));
+  p.stats.earned = Math.min(IMPORT_EARNED_CAP, Math.max(0, Math.round(num(sp.totalEarned, 0))));
   p.heat = clamp(num(sp.heat, p.heat), 0, 100);
   const day = num(sp.day, 1);
   p.tier = clamp(1 + Math.floor((day - 1) / 3), 1, 8);
@@ -116,6 +131,32 @@ function seedFromSp(p: ReturnType<typeof newPlayer>, sp: Record<string, unknown>
   if (typeof bankId === "string" && BANKS.some((b) => b.id === bankId)) p.profile.bankId = bankId;
   const town = prof.hometown ?? sp.hometown;
   if (typeof town === "string" && town.trim()) p.profile.hometown = town.slice(0, 60);
+}
+
+
+async function lineageClaimed(db: DB, key: string): Promise<boolean> {
+  const rows = await db.select({ key: schema.lineage.key }).from(schema.lineage).where(eq(schema.lineage.key, key)).limit(1);
+  return rows.length > 0;
+}
+
+async function claimImport(db: DB, code: string, sp: Record<string, unknown>, fallback: Profile): Promise<void> {
+  const prof = (sp.profile ?? sp.settings ?? sp) as Record<string, unknown>;
+  const pick = (v: unknown, fb: string) => (typeof v === "string" && v.trim() ? v : fb);
+  // Identity fields missing from the code fall back to the join-form
+  // profile, so identity-less codes don't all collide on one empty key.
+  const name = pick(prof.name ?? prof.opName ?? sp.name, fallback.name);
+  const town = pick(prof.hometown ?? sp.hometown, fallback.hometown);
+  const bank = pick(prof.bankId ?? sp.bankId, fallback.bankId);
+  const key = await hashKey("imp", code);
+  const idKey = await hashKey("impid", `${name}|${town}|${bank}`.toLowerCase());
+  // Pre-check both claims before burning either: the old order claimed the
+  // code hash first, so an identity conflict permanently burned a code
+  // that was never redeemed. The atomic claimLineage below still decides
+  // true races (create-vs-join across rooms).
+  if (await lineageClaimed(db, key)) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+  if (await lineageClaimed(db, idKey)) throw new Error("That operator already crossed over once — one KEVIN1 import per operator identity. Start fresh, or import a different save.");
+  if (!(await claimLineage(db, key))) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+  if (!(await claimLineage(db, idKey))) throw new Error("That operator already crossed over once — one KEVIN1 import per operator identity. Start fresh, or import a different save.");
 }
 
 const profileSchema = z.object({
@@ -159,21 +200,23 @@ export const Actions = {
         if (!exists[0]) break; code = roomCode();
       }
       const world = newWorld(args.seasonLength);
-      const inserted = await db.insert(schema.rooms).values({
-        code, phase: "lobby", pace: args.pace, seasonLength: args.seasonLength, world: JSON.stringify(world), eventSeq: 0,
-      }).returning({ id: schema.rooms.id });
-      const roomId = inserted[0]!.id;
       const st = newPlayer(args.profile as Profile);
+      // Validate and claim the import BEFORE inserting the room: a bad or
+      // already-redeemed code used to orphan a playerless room row (and
+      // inflate the owner's room count) on every failed attempt.
       if (args.importCode?.trim()) {
         const sp = decodeSpSave(args.importCode.trim());
         if (!sp) throw new Error("That KEVIN1 code couldn't be read — make sure the whole code was pasted, or clear the field to start fresh.");
-        const key = await hashKey("imp", args.importCode.trim());
-        if (!(await claimLineage(db, key))) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+        await claimImport(db, args.importCode.trim(), sp, args.profile as Profile);
         seedFromSp(st, sp);
       } else {
         const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());
         if (await claimLineage(db, key)) st.balance += 1000; // SP first-timer bonus, once per operator identity
       }
+      const inserted = await db.insert(schema.rooms).values({
+        code, phase: "lobby", pace: args.pace, seasonLength: args.seasonLength, world: JSON.stringify(world), eventSeq: 0,
+      }).returning({ id: schema.rooms.id });
+      const roomId = inserted[0]!.id;
       grantChimeCushion(st, world);
       const tk = newToken();
       const prow = await db.insert(schema.players).values({
@@ -213,8 +256,7 @@ export const Actions = {
       if (args.importCode?.trim()) {
         const sp = decodeSpSave(args.importCode.trim());
         if (!sp) throw new Error("That KEVIN1 code couldn't be read — make sure the whole code was pasted, or clear the field to start fresh.");
-        const key = await hashKey("imp", args.importCode.trim());
-        if (!(await claimLineage(db, key))) throw new Error("That KEVIN1 code was already redeemed — SP's one-redemption lineage rule. A save can only cross over once.");
+        await claimImport(db, args.importCode.trim(), sp, args.profile as Profile);
         seedFromSp(st, sp);
       } else {
         const key = await hashKey("bonus", `${st.profile.name}|${st.profile.hometown}|${st.profile.bankId}`.toLowerCase());

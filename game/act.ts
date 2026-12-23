@@ -48,6 +48,18 @@ const JOURNALIST: Persona = {
 // Exact money: the amount the player typed is the amount that moves, or the
 // verb refuses. Silent clamping charged a different amount than entered
 // ($1 offshore became a $10 move). Whole dollars only — the game's money is.
+// Record ids (bets, bounties, plans, services, alerts, limit orders, loans)
+// must never collide: the old Date.now()+ri(1,999) scheme collided under
+// parallel creation in the same millisecond, and the heal layer then
+// silently dropped the duplicate escrow/listing record. A monotonic
+// process-local sequence (seeded from the clock, so restarts move past
+// every id already stored) makes collisions impossible in one process,
+// and the standalone host is one process by design.
+let lastRecordId = 0;
+function recordId(): number {
+  lastRecordId = Math.max(Date.now(), lastRecordId + 1);
+  return lastRecordId;
+}
 function exactAmt(v: unknown, min: number, max: number, what = "Amount"): number {
   const n = typeof v === "number" ? v : NaN;
   if (!isFinite(n) || !Number.isInteger(n)) throw new Error(`${what} must be a whole-dollar amount.`);
@@ -654,7 +666,7 @@ async function resolveCall(ac: AC, call: ActiveCall, outcome: "win" | "hangup" |
     let bigotNote = "";
     if (persona.bigot) {
       pay *= 1.25;
-      bigotNote = " — includes the BIGOT TAX (+25%): he paid extra for the privilege of being wrong about you.";
+      bigotNote = " — includes the BIGOT TAX (+25%): they paid extra for the privilege of being wrong about you.";
       feel(w, call.personaKey, "embarrassment", 75, ac.day, "closed by the very voice he ranted about", true);
       const season = seasonOf(ac.world, ac.day);
       if (!w.plaques.some((pl) => pl.title === "Closed the Bigot" && pl.holder === me.profile.name && pl.season === season)) {
@@ -1407,7 +1419,7 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
     if (toId === ac.meId) throw new Error("Lending to yourself is not a loan, it's a diary entry.");
     const amount = exactAmt(a.amount, 10, 1_000_000);
     const dueDays = exactInt(a.dueDays ?? 3, 1, 14, "Due days");
-    const id = Date.now() + ri(1, 9999);
+    const id = recordId();
     const owed = Math.round(amount * 1.1);
     ac.me.loans.push({ id, otherId: toId, otherName: target.profile.name, amount: owed, dueDay: ac.day + dueDays, dir: "owed" });
     target.loans.push({ id, otherId: ac.meId, otherName: ac.me.profile.name, amount: owed, dueDay: ac.day + dueDays, dir: "pending" });
@@ -1624,14 +1636,16 @@ export const moneyVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => 
   },
 
   async setAlert(ac, a) {
+    if (ac.me.alerts.length >= 20) throw new Error("Twenty price alerts is the desk's limit — cancel one first.");
     const sym = String(a.sym ?? ""); if (!ac.world.market[sym]) throw new Error("Unknown asset.");
-    ac.me.alerts.push({ id: Date.now() + ri(1, 999), sym, dir: a.dir === "below" ? "below" : "above", price: exactQty(a.price, 0.01, 1_000_000_000, "Alert price") });
+    ac.me.alerts.push({ id: recordId(), sym, dir: a.dir === "below" ? "below" : "above", price: exactQty(a.price, 0.01, 1_000_000_000, "Alert price") });
     return "Alert set — the Margin Desk will message you when it trips.";
   },
 
   async addLimit(ac, a) {
+    if (ac.me.limitOrders.length >= 20) throw new Error("Twenty resting limit orders is the desk's limit — cancel one first.");
     const sym = String(a.sym ?? ""); if (!ac.world.market[sym]) throw new Error("Unknown asset.");
-    ac.me.limitOrders.push({ id: Date.now() + ri(1, 999), sym, side: a.side === "sell" ? "sell" : "buy", qty: exactQty(a.qty, 0.01, 1_000_000), price: exactQty(a.price, 0.01, 1_000_000_000, "Limit price") });
+    ac.me.limitOrders.push({ id: recordId(), sym, side: a.side === "sell" ? "sell" : "buy", qty: exactQty(a.qty, 0.01, 1_000_000), price: exactQty(a.price, 0.01, 1_000_000_000, "Limit price") });
     return "Limit order resting. It fills on a market tick through your price — even while you're offline.";
   },
 
@@ -1704,10 +1718,11 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   async bountyPost(ac, a) {
     if (Number(a.toId) === ac.meId) throw new Error("A bounty on yourself is a cry for help, not a contract.");
     const amount = exactAmt(a.amount, 50, 1_000_000);
+    if (ac.world.bounties.filter((b) => !b.claimedBy).length >= 50) throw new Error("Fifty open bounties is the board's limit — let some collect first.");
     if (ac.me.balance < amount) throw new Error("Bounties are escrowed up front.");
     const target = ac.other(Number(a.toId)); if (!target) throw new Error("Target not found.");
     ac.me.balance -= amount;
-    ac.world.bounties.push({ id: Date.now() + ri(1, 999), posterId: ac.meId, posterName: ac.me.profile.name, targetId: Number(a.toId), targetName: target.profile.name, amount, kind: a.kind === "expose" ? "expose" : "sabotage" });
+    ac.world.bounties.push({ id: recordId(), posterId: ac.meId, posterName: ac.me.profile.name, targetId: Number(a.toId), targetName: target.profile.name, amount, kind: a.kind === "expose" ? "expose" : "sabotage" });
     return `Bounty posted: ${money(amount)} on ${target.profile.name}. First operator to land sabotage/exposure collects.`;
   },
 
@@ -1723,7 +1738,8 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
 
   async planAdd(ac, a) {
     const text = String(a.text ?? "").trim().slice(0, 200); if (!text) throw new Error("Write the plan first.");
-    ac.world.plans.push({ id: Date.now() + ri(1, 999), author: ac.me.profile.name, text, day: ac.day });
+    if (ac.world.plans.length >= 50) throw new Error("The Plans Board holds 50 plans — take an old one down first.");
+    ac.world.plans.push({ id: recordId(), author: ac.me.profile.name, text, day: ac.day });
     return "Pinned to the Plans Board.";
   },
 
@@ -1773,9 +1789,10 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
 
   async betCreate(ac, a) {
     const stake = exactAmt(a.stake, 10, 100_000, "Stake");
+    if (ac.world.bets.filter((b) => !b.settled).length >= 50) throw new Error("Fifty open bets is the board's limit — settle some first.");
     if (ac.me.balance < stake) throw new Error("Your stake is escrowed up front.");
     ac.me.balance -= stake;
-    const bet = { id: Date.now() + ri(1, 999), creatorId: ac.meId, creatorName: ac.me.profile.name, desc: String(a.desc ?? "Side bet").slice(0, 120), kind: (a.kind === "firstCapture" ? "firstCapture" : "manual") as "firstCapture" | "manual", stake, entries: [], settled: false };
+    const bet = { id: recordId(), creatorId: ac.meId, creatorName: ac.me.profile.name, desc: String(a.desc ?? "Side bet").slice(0, 120), kind: (a.kind === "firstCapture" ? "firstCapture" : "manual") as "firstCapture" | "manual", stake, entries: [], settled: false };
     ac.world.bets.push(bet);
     return "Bet posted with your stake in escrow. Others join from the Floor; first-capture bets settle themselves.";
   },
@@ -1813,9 +1830,10 @@ export const roomVerbs: Record<string, (ac: AC, a: Record<string, unknown>) => P
   },
 
   async serviceList(ac, a) {
+    if (ac.world.services.filter((x) => x.sellerId === ac.meId).length >= 5) throw new Error("Five live listings per operator — let one sell (or sit) before posting more.");
     const kind = String(a.kind ?? "leads");
     const price = exactAmt(a.price, 10, 100_000, "Price");
-    ac.world.services.push({ id: Date.now() + ri(1, 999), sellerId: ac.meId, sellerName: ac.me.profile.name, kind: kind === "laundry" || kind === "fixer" ? kind : "leads", desc: String(a.desc ?? "").slice(0, 120), price });
+    ac.world.services.push({ id: recordId(), sellerId: ac.meId, sellerName: ac.me.profile.name, kind: kind === "laundry" || kind === "fixer" ? kind : "leads", desc: String(a.desc ?? "").slice(0, 120), price });
     return "Listed on the Basement board. Your price, your reputation.";
   },
 
