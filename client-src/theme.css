@@ -42,7 +42,7 @@
 
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
-    min-height: 2.25rem;
+    min-height: 2.75rem;
   }
   body { background: var(--bg); }
 }

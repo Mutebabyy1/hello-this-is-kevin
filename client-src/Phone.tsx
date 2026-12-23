@@ -171,7 +171,11 @@ export function Phone({ session, onLeave, onTutorial }: { session: Session; onLe
   if (stateQ.isPending || !snap) {
     return <div className="flex min-h-[60vh] items-center justify-center text-sm" style={{ color: "var(--dim)" }}>Connecting to the floor…</div>;
   }
-  if (stateQ.error) {
+  // A transient poll failure must not throw a player out of a game they
+  // can already see: the error screen is only for having no snapshot at
+  // all. With a snapshot, the 2.5s poll keeps retrying underneath and
+  // the next good answer quietly replaces the stale one.
+  if (stateQ.error && !snap) {
     return (
       <div className="mx-auto max-w-[430px] px-4 pt-16 text-center">
         <p className="text-base font-semibold">Connection lost</p>

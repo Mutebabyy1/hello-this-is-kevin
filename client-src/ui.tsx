@@ -33,7 +33,7 @@ export const fmtPrice = (n: number) => {
   if (Math.abs(n) >= 10 || n === 0) return fmt(n);
   return (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: Math.abs(n) < 1 ? 4 : 2 });
 };
-export const BUILD_VERSION = "MP-1.4.0";
+export const BUILD_VERSION = "MP-1.4.1";
 
 // "1 call" / "2 calls" — never "1 calls" or "2 point(s)".
 export const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);

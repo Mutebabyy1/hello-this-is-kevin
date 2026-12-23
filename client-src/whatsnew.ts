@@ -12,6 +12,13 @@ export interface GameUpdate {
 
 export const UPDATES: GameUpdate[] = [
   {
+    id: "2026-12-16-taxonomy-qa",
+    date: "Dec 16, 2026",
+    title: "Steadier books, fairer imports",
+    summary:
+      "A full quality pass across the game. Imported single-player saves now cross over once per operator with a bounded veteran start, so a forged code can't mint a fortune in a shared room. Bets, bounties, plans, and listings can no longer collide and vanish when operators post at the same instant, boards and alert lists have sane caps so rooms stay fast, buttons got bigger tap targets, and a few lines of wording got corrected.",
+  },
+  {
     id: "2026-12-10-polish-pass",
     date: "Dec 10, 2026",
     title: "The big polish pass — faster and steadier",
